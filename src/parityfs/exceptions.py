@@ -37,3 +37,7 @@ class MissingChunkMetadataError(CatalogError):
 
 class ChunkConflictError(CatalogError):
     """Raised when identical chunk IDs carry conflicting size or layout metadata."""
+
+
+class ChunkingError(ParityFSError, ValueError):
+    """Raised when content-defined or fixed chunking parameters are invalid."""

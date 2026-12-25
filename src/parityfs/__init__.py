@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from parityfs.chunking import (
+    Chunk,
+    FastCDCChunker,
+    FixedChunker,
+    chunk_data,
+    fastcdc_chunk,
+    fixed_chunk,
+    iter_chunk_data,
+)
 from parityfs.exceptions import (
     CatalogError,
     ChunkConflictError,
+    ChunkingError,
     InvalidManifestError,
     MissingChunkMetadataError,
     NodeNotFoundError,
@@ -44,13 +54,17 @@ __version__ = "0.1.0"
 __all__ = [
     "CatalogError",
     "CatalogStats",
+    "Chunk",
     "ChunkConflictError",
     "ChunkDescriptor",
     "ChunkInput",
     "ChunkingConfig",
+    "ChunkingError",
     "CipherAlgorithm",
     "EncryptionEnvelopeMeta",
     "ErasureConfig",
+    "FastCDCChunker",
+    "FixedChunker",
     "InvalidManifestError",
     "ManifestChunkEntry",
     "ManifestInspection",
@@ -70,7 +84,11 @@ __all__ = [
     "VersionConflictError",
     "__version__",
     "build_manifest",
+    "chunk_data",
     "deserialize_manifest",
+    "fastcdc_chunk",
+    "fixed_chunk",
+    "iter_chunk_data",
     "serialize_manifest",
     "verify_manifest_integrity",
 ]
