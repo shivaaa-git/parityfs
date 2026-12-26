@@ -41,3 +41,19 @@ class ChunkConflictError(CatalogError):
 
 class ChunkingError(ParityFSError, ValueError):
     """Raised when content-defined or fixed chunking parameters are invalid."""
+
+
+class ErasureError(ParityFSError, ValueError):
+    """Raised when GF(2^8) or Reed-Solomon erasure coding parameters or inputs are invalid."""
+
+
+class InsufficientShardsError(ErasureError):
+    """Raised when fewer than k valid shards are available for reconstruction."""
+
+
+class SingularMatrixError(ErasureError):
+    """Raised when a GF(2^8) matrix is not invertible."""
+
+
+class GF256ZeroDivisionError(ZeroDivisionError, ErasureError):
+    """Raised on division by zero or inversion of zero in GF(2^8)."""
