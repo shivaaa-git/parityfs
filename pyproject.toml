@@ -9,6 +9,7 @@ description = "FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded distribu
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=42.0",
     "pydantic>=2.7,<3.0",
 ]
 
