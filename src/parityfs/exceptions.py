@@ -57,3 +57,23 @@ class SingularMatrixError(ErasureError):
 
 class GF256ZeroDivisionError(ZeroDivisionError, ErasureError):
     """Raised on division by zero or inversion of zero in GF(2^8)."""
+
+
+class CryptoError(ParityFSError):
+    """Base exception for AEAD envelope, key management, and keyed addressing errors."""
+
+
+class InvalidKeyError(CryptoError, ValueError):
+    """Raised when key material, key identifiers, or key versions are invalid or revoked."""
+
+
+class KeyNotFoundError(CryptoError):
+    """Raised when a requested (key_id, key_version) is missing from a key ring."""
+
+
+class EnvelopeFormatError(CryptoError, ValueError):
+    """Raised when envelope headers, algorithm, nonce, or metadata are malformed."""
+
+
+class AuthenticationError(CryptoError):
+    """Raised when AEAD authentication or keyed chunk verification fails."""
