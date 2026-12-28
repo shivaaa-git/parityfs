@@ -11,24 +11,27 @@ FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distrib
 - **`parityfs.models`**: Strict frozen Pydantic v2 domain models (`ObjectManifest`, `ManifestChunkEntry`, `ChunkDescriptor`, `ErasureConfig`, `ChunkingConfig`, `EncryptionEnvelopeMeta`, `ShardPlacement`, `NodeRecord`, `CatalogStats`) with UTC timestamp, object key, nonce, and hex digest validation.
 - **`parityfs.metadata.manifest`**: Manifest slice assembly (`build_manifest`, `ChunkInput`), chunk-to-policy verification (`verify_manifest_integrity`), and canonical JSON round-tripping (`serialize_manifest`, `deserialize_manifest`).
 - **`parityfs.metadata.catalog`**: Thread-safe SQLite WAL metadata catalog (`MetadataCatalog`) supporting monotonic epoch tracking, storage node registration, optimistic-concurrency versioned object manifests, chunk deduplication reference counting, shard placement/status tracking, tombstoning, and unreferenced chunk reclamation.
-- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`).
+- **`parityfs.cluster.node`**: FastAPI shard server (`ShardNodeServer`, `ShardNodeConfig`, `ShardStore`, `create_node_app`, `ShardMetadata`, `NodeHealth`) providing atomic on-disk shard persistence, `X-Shard-Sha256` validation, capacity tracking, and on-read bit-rot checks.
+- **`parityfs.cluster.coordinator`**: Async striped cluster coordinator (`ClusterCoordinator`) combining FastCDC chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD sealing, Cauchy RS `(k, m)` encoding, zone-aware Rendezvous Hashing placement, parallel `httpx` shard PUT/GET, and degraded-mode recovery across up to `m` unavailable or corrupt nodes.
+- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`).
 
-Next components in progress: multi-node FastAPI shard cluster, background bit-rot scrubber and GC reclaimer, chaos fault-injection suite, and CLI.
+Next components in progress: background bit-rot scrubber and GC reclaimer, chaos fault-injection suite, and CLI.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Client["Caller / Byte Stream"] --> Chunker["FastCDCChunker (64-bit Gear + Normalized Split)"]
+    Client["Caller / Async Client"] --> Coord["ClusterCoordinator (Striped Async PUT/GET)"]
+    Coord --> Chunker["FastCDCChunker (64-bit Gear + Normalized Split)"]
     Chunker --> Crypto["KeyRing (Keyed BLAKE2b + ChaCha20-Poly1305 AEAD)"]
     Crypto --> Codec["ReedSolomonCodec (Cauchy GF(2^8) k+m)"]
-    Codec --> Slice["build_manifest() & ChunkInput"]
-    Slice --> Verify["verify_manifest_integrity()"]
-    Verify --> Catalog["MetadataCatalog (SQLite WAL)"]
+    Codec --> Slice["build_manifest() & verify_manifest_integrity()"]
+    Slice --> Catalog["MetadataCatalog (SQLite WAL)"]
+    Coord -->|Parallel httpx| Nodes["ShardNodeServer Cluster (FastAPI + ShardStore)"]
     Catalog --> Meta[(manifests & manifest_chunks)]
     Catalog --> Chunks[(chunks & ref_count)]
     Catalog --> Shards[(shard_placements)]
-    Catalog --> Nodes[(nodes registry)]
+    Catalog --> NodeReg[(nodes registry)]
 ```
 
 ## Quick Start
@@ -131,4 +134,55 @@ with MetadataCatalog(Path("catalog.db")) as catalog:
         )
     committed = catalog.put_manifest(manifest, descriptors)
     print(committed.object_key, len(committed.chunks), catalog.get_stats().dedup_ratio)
+```
+
+### Usage Example (Async Multi-Node Cluster)
+
+```python
+import asyncio
+import os
+from pathlib import Path
+
+from parityfs import (
+    ChunkingConfig,
+    ClusterCoordinator,
+    ErasureConfig,
+    KeyRing,
+    MetadataCatalog,
+    ShardNodeConfig,
+    ShardNodeServer,
+)
+
+
+async def run_cluster_demo(root: Path) -> None:
+    erasure = ErasureConfig(data_shards=4, parity_shards=2)
+    chunking = ChunkingConfig(algorithm="fastcdc", min_size=1024, avg_size=4096, max_size=16384)
+    keyring = KeyRing.generate(key_id="cluster-dek")
+    servers = [
+        ShardNodeServer(ShardNodeConfig(node_id=f"node-{i}", data_dir=root / f"node-{i}"))
+        for i in range(erasure.total_shards)
+    ]
+
+    await asyncio.gather(*(s.start() for s in servers))
+    try:
+        with MetadataCatalog(root / "catalog.db") as catalog:
+            for server in servers:
+                catalog.register_node(server.to_node_record())
+
+            payload = os.urandom(64 * 1024)
+            async with ClusterCoordinator(
+                catalog, keyring, erasure=erasure, chunking=chunking
+            ) as coord:
+                await coord.put_object("datasets/sample.bin", payload)
+
+                # Simulate 2 dead nodes (== parity_shards) and verify degraded GET recovery
+                await servers[0].stop()
+                await servers[4].stop()
+                recovered = await coord.get_object("datasets/sample.bin")
+                assert recovered == payload
+    finally:
+        await asyncio.gather(*(s.stop() for s in servers if s.is_running))
+
+
+asyncio.run(run_cluster_demo(Path("cluster-data")))
 ```
