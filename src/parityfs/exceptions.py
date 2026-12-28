@@ -77,3 +77,27 @@ class EnvelopeFormatError(CryptoError, ValueError):
 
 class AuthenticationError(CryptoError):
     """Raised when AEAD authentication or keyed chunk verification fails."""
+
+
+class ClusterError(ParityFSError):
+    """Base exception for distributed shard node and coordinator errors."""
+
+
+class ShardNotFoundError(ClusterError):
+    """Raised when a requested shard is missing on a storage node."""
+
+
+class ShardCorruptError(ClusterError):
+    """Raised when a shard fails checksum or size verification."""
+
+
+class CapacityExceededError(ClusterError):
+    """Raised when writing a shard would exceed a node's configured capacity."""
+
+
+class NodeUnavailableError(ClusterError):
+    """Raised when a storage node fails transport or returns an unexpected error."""
+
+
+class InsufficientNodesError(ClusterError):
+    """Raised when too few online nodes are available for the erasure policy."""
