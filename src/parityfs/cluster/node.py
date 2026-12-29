@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from parityfs.exceptions import (
     CapacityExceededError,
     ClusterError,
+    ShardConflictError,
     ShardCorruptError,
     ShardNotFoundError,
 )
@@ -288,10 +289,19 @@ class ShardStore:
                 stored_at=mtime,
             )
 
-    def delete_shard(self, chunk_id: str, shard_index: int) -> bool:
+    def delete_shard(
+        self,
+        chunk_id: str,
+        shard_index: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> bool:
         """Delete a stored shard and prune empty parent directories."""
         cid = _normalize_chunk_id(chunk_id)
         idx = _validate_shard_index(shard_index)
+        expected_norm = (
+            _validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
+        )
         bin_file = self.shard_path(cid, idx)
         meta_file = self.meta_path(cid, idx)
 
@@ -301,6 +311,19 @@ class ShardStore:
             has_meta = meta_file.is_file()
             if not existed and not has_meta:
                 return False
+
+            if expected_norm is not None:
+                recorded_hash: str | None = None
+                if has_meta:
+                    with contextlib.suppress(ShardCorruptError):
+                        recorded_hash = self._read_meta_file(meta_file, cid, idx).shard_hash
+                if recorded_hash is None and existed:
+                    recorded_hash = hashlib.sha256(bin_file.read_bytes()).hexdigest()
+                if recorded_hash is not None and recorded_hash != expected_norm:
+                    raise ShardConflictError(
+                        f"shard ({cid}, {idx}) hash mismatch: expected {expected_norm}, "
+                        f"found {recorded_hash}"
+                    )
 
             bin_file.unlink(missing_ok=True)
             meta_file.unlink(missing_ok=True)
@@ -383,6 +406,8 @@ class ShardStore:
 def _raise_http_for_cluster_error(exc: ClusterError) -> None:
     if isinstance(exc, ShardNotFoundError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ShardConflictError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, CapacityExceededError):
         raise HTTPException(status_code=507, detail=str(exc)) from exc
     if isinstance(exc, ShardCorruptError):
@@ -473,11 +498,24 @@ def create_node_app(
         )
 
     @app.delete("/shards/{chunk_id}/{shard_index}")
-    async def delete_shard(chunk_id: str, shard_index: int) -> dict[str, object]:
+    async def delete_shard(
+        chunk_id: str,
+        shard_index: int,
+        request: Request,
+        expected_sha256: str | None = None,
+    ) -> dict[str, object]:
         _require_available()
+        expected = expected_sha256 or request.headers.get("x-shard-sha256")
         try:
             cid = _normalize_chunk_id(chunk_id)
-            deleted = await asyncio.to_thread(store.delete_shard, cid, shard_index)
+            deleted = await asyncio.to_thread(
+                store.delete_shard,
+                cid,
+                shard_index,
+                expected_sha256=expected,
+            )
+        except ShardCorruptError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ClusterError as exc:
             _raise_http_for_cluster_error(exc)
         if not deleted:

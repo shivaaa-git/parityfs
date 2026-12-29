@@ -85,6 +85,23 @@ class ObjectStatus(StrEnum):
     TOMBSTONED = "tombstoned"
 
 
+class GCRunPhase(StrEnum):
+    """Execution phase of a persistent two-phase mark-and-sweep GC run."""
+
+    MARKING = "marking"
+    SWEEPING = "sweeping"
+    COMPLETED = "completed"
+
+
+class GCCandidateState(StrEnum):
+    """Per-chunk progress state within a persistent GC sweep run."""
+
+    MARKED = "marked"
+    SHARDS_DELETED = "shards_deleted"
+    RECLAIMED = "reclaimed"
+    SUPERSEDED = "superseded"
+
+
 class CipherAlgorithm(StrEnum):
     """Authenticated encryption algorithm applied to chunk payloads."""
 
@@ -357,3 +374,47 @@ class CatalogStats(BaseModel):
     physical_stored_bytes: int = Field(ge=0)
     dedup_ratio: float = Field(ge=0.0)
     online_nodes: int = Field(ge=0)
+
+
+class GCCandidateShard(BaseModel):
+    """Snapshot of a physical shard scheduled for deletion during GC sweep."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shard_index: int = Field(ge=0, lt=255)
+    node_id: str = Field(min_length=1, max_length=128)
+    shard_hash: HexDigest
+    size_bytes: int = Field(ge=0)
+
+
+class GCCandidateRecord(BaseModel):
+    """Persisted per-chunk state for crash-safe two-phase mark-and-sweep GC."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=128)
+    chunk_id: HexDigest
+    state: GCCandidateState
+    pending_shards: tuple[GCCandidateShard, ...] = ()
+    shards_deleted: int = Field(default=0, ge=0)
+    bytes_reclaimed: int = Field(default=0, ge=0)
+
+
+class GCRunRecord(BaseModel):
+    """Persistent checkpoint record for a two-phase mark-and-sweep GC cycle."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=128)
+    phase: GCRunPhase
+    cutoff_epoch: int = Field(ge=1)
+    grace_epochs: int = Field(ge=0)
+    started_at: UtcDatetime
+    mark_completed_at: UtcDatetime | None = None
+    completed_at: UtcDatetime | None = None
+    tombstones_purged: int = Field(default=0, ge=0)
+    chunks_marked: int = Field(default=0, ge=0)
+    chunks_swept: int = Field(default=0, ge=0)
+    chunks_superseded: int = Field(default=0, ge=0)
+    shards_deleted: int = Field(default=0, ge=0)
+    bytes_reclaimed: int = Field(default=0, ge=0)

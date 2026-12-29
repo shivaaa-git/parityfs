@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -26,6 +27,11 @@ from parityfs.models import (
     ChunkingConfig,
     EncryptionEnvelopeMeta,
     ErasureConfig,
+    GCCandidateRecord,
+    GCCandidateShard,
+    GCCandidateState,
+    GCRunPhase,
+    GCRunRecord,
     ManifestChunkEntry,
     ManifestInspection,
     NodeRecord,
@@ -39,7 +45,7 @@ from parityfs.models import (
     utc_now,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -76,7 +82,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         encryption_json TEXT,
         ref_count INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0),
         created_at TEXT NOT NULL,
-        last_scrubbed_at TEXT
+        last_scrubbed_at TEXT,
+        gc_state TEXT NOT NULL DEFAULT 'live' CHECK (gc_state IN ('live', 'sweeping')),
+        gc_run_id TEXT
     )
     """,
     """
@@ -143,6 +151,38 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_shard_placements_node_id
         ON shard_placements (node_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gc_runs (
+        run_id TEXT PRIMARY KEY,
+        phase TEXT NOT NULL CHECK (phase IN ('marking', 'sweeping', 'completed')),
+        cutoff_epoch INTEGER NOT NULL CHECK (cutoff_epoch >= 1),
+        grace_epochs INTEGER NOT NULL CHECK (grace_epochs >= 0),
+        started_at TEXT NOT NULL,
+        mark_completed_at TEXT,
+        completed_at TEXT,
+        tombstones_purged INTEGER NOT NULL DEFAULT 0,
+        chunks_marked INTEGER NOT NULL DEFAULT 0,
+        chunks_swept INTEGER NOT NULL DEFAULT 0,
+        chunks_superseded INTEGER NOT NULL DEFAULT 0,
+        shards_deleted INTEGER NOT NULL DEFAULT 0,
+        bytes_reclaimed INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gc_candidates (
+        run_id TEXT NOT NULL REFERENCES gc_runs(run_id) ON DELETE CASCADE,
+        chunk_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('marked', 'shards_deleted', 'reclaimed', 'superseded')),
+        shards_json TEXT NOT NULL,
+        shards_deleted INTEGER NOT NULL DEFAULT 0,
+        bytes_reclaimed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (run_id, chunk_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_gc_candidates_chunk_id
+        ON gc_candidates (chunk_id)
     """,
 )
 
@@ -233,6 +273,20 @@ class MetadataCatalog:
         with self._write_tx() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
+            }
+            if "gc_state" not in cols:
+                conn.execute(
+                    "ALTER TABLE chunks ADD COLUMN gc_state TEXT NOT NULL DEFAULT 'live' "
+                    "CHECK (gc_state IN ('live', 'sweeping'))"
+                )
+            if "gc_run_id" not in cols:
+                conn.execute("ALTER TABLE chunks ADD COLUMN gc_run_id TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chunks_gc_state ON chunks (gc_state, ref_count)"
+            )
             existing = conn.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = ?",
                 (SCHEMA_VERSION,),
@@ -505,8 +559,9 @@ class MetadataCatalog:
                 """
                 INSERT INTO chunks (
                     chunk_id, raw_size, stored_size, data_shards, parity_shards,
-                    matrix_type, encryption_json, ref_count, created_at, last_scrubbed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    matrix_type, encryption_json, ref_count, created_at, last_scrubbed_at,
+                    gc_state, gc_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'live', NULL)
                 """,
                 (
                     descriptor.chunk_id,
@@ -518,6 +573,31 @@ class MetadataCatalog:
                     descriptor.encryption.model_dump_json() if descriptor.encryption else None,
                     _format_dt(descriptor.created_at),
                     _format_dt(descriptor.last_scrubbed_at) if descriptor.last_scrubbed_at else None,
+                ),
+            )
+        elif str(existing["gc_state"]) == "sweeping" and int(existing["ref_count"]) == 0:
+            conn.execute(
+                "DELETE FROM shard_placements WHERE chunk_id = ?",
+                (descriptor.chunk_id,),
+            )
+            conn.execute(
+                """
+                UPDATE chunks
+                SET raw_size = ?, stored_size = ?, data_shards = ?, parity_shards = ?,
+                    matrix_type = ?, encryption_json = ?, created_at = ?,
+                    last_scrubbed_at = ?, gc_state = 'live', gc_run_id = NULL
+                WHERE chunk_id = ?
+                """,
+                (
+                    descriptor.raw_size,
+                    descriptor.stored_size,
+                    descriptor.erasure.data_shards,
+                    descriptor.erasure.parity_shards,
+                    descriptor.erasure.matrix_type,
+                    descriptor.encryption.model_dump_json() if descriptor.encryption else None,
+                    _format_dt(descriptor.created_at),
+                    _format_dt(descriptor.last_scrubbed_at) if descriptor.last_scrubbed_at else None,
+                    descriptor.chunk_id,
                 ),
             )
         else:
@@ -818,51 +898,587 @@ class MetadataCatalog:
             assert updated is not None
             return self._hydrate_manifest(conn, updated)
 
+    def _purge_expired_tombstones_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        before_epoch: int,
+        reconcile_ref_counts: bool = False,
+    ) -> int:
+        expired = conn.execute(
+            """
+            SELECT object_key, version_id
+            FROM manifests
+            WHERE status = ? AND deleted_epoch < ?
+            """,
+            (ObjectStatus.TOMBSTONED.value, before_epoch),
+        ).fetchall()
+        if expired:
+            if not reconcile_ref_counts:
+                for row in expired:
+                    obj_key = str(row["object_key"])
+                    ver_id = int(row["version_id"])
+                    chunk_counts = conn.execute(
+                        """
+                        SELECT chunk_id, COUNT(*) AS refs
+                        FROM manifest_chunks
+                        WHERE object_key = ? AND version_id = ?
+                        GROUP BY chunk_id
+                        """,
+                        (obj_key, ver_id),
+                    ).fetchall()
+                    for ref_row in chunk_counts:
+                        conn.execute(
+                            "UPDATE chunks SET ref_count = ref_count - ? WHERE chunk_id = ?",
+                            (int(ref_row["refs"]), str(ref_row["chunk_id"])),
+                        )
+            conn.execute(
+                "DELETE FROM manifests WHERE status = ? AND deleted_epoch < ?",
+                (ObjectStatus.TOMBSTONED.value, before_epoch),
+            )
+
+        if reconcile_ref_counts:
+            conn.execute(
+                """
+                UPDATE chunks
+                SET ref_count = (
+                    SELECT COUNT(*)
+                    FROM manifest_chunks mc
+                    WHERE mc.chunk_id = chunks.chunk_id
+                )
+                """
+            )
+        return len(expired)
+
     def purge_tombstones(self, *, before_epoch: int) -> int:
         """Delete tombstoned manifests whose deleted_epoch < before_epoch and decrement refcounts."""
         if before_epoch < 1:
             raise CatalogError("before_epoch must be >= 1")
 
         with self._write_tx() as conn:
-            expired = conn.execute(
-                """
-                SELECT object_key, version_id
-                FROM manifests
-                WHERE status = ? AND deleted_epoch < ?
-                """,
-                (ObjectStatus.TOMBSTONED.value, before_epoch),
-            ).fetchall()
-            if not expired:
-                return 0
+            return self._purge_expired_tombstones_in_tx(
+                conn,
+                before_epoch=before_epoch,
+                reconcile_ref_counts=False,
+            )
 
-            for row in expired:
-                obj_key = str(row["object_key"])
-                ver_id = int(row["version_id"])
-                chunk_counts = conn.execute(
-                    """
-                    SELECT chunk_id, COUNT(*) AS refs
-                    FROM manifest_chunks
-                    WHERE object_key = ? AND version_id = ?
-                    GROUP BY chunk_id
-                    """,
-                    (obj_key, ver_id),
-                ).fetchall()
-                for ref_row in chunk_counts:
-                    conn.execute(
-                        "UPDATE chunks SET ref_count = ref_count - ? WHERE chunk_id = ?",
-                        (int(ref_row["refs"]), str(ref_row["chunk_id"])),
-                    )
-                conn.execute(
-                    "DELETE FROM manifests WHERE object_key = ? AND version_id = ?",
-                    (obj_key, ver_id),
-                )
-
-            return len(expired)
-
-    def get_chunk(self, chunk_id: str) -> ChunkDescriptor | None:
+    def get_chunk(
+        self,
+        chunk_id: str,
+        *,
+        include_sweeping: bool = False,
+    ) -> ChunkDescriptor | None:
         """Retrieve a ChunkDescriptor and its shard placements by chunk_id."""
         with self._read_tx() as conn:
-            return self._load_chunk(conn, chunk_id.lower())
+            return self._load_chunk(conn, chunk_id.lower(), include_sweeping=include_sweeping)
+
+    def list_chunks(
+        self,
+        *,
+        limit: int = 1000,
+        after_chunk_id: str | None = None,
+        stale_before: datetime | None = None,
+        include_unhealthy: bool = True,
+        include_unreferenced: bool = False,
+    ) -> list[ChunkDescriptor]:
+        """List live chunk descriptors with optional cursor and scrub-staleness filters."""
+        if limit < 0:
+            raise CatalogError("limit must be non-negative")
+
+        clauses = ["c.gc_state = 'live'"]
+        params: list[object] = []
+        if not include_unreferenced:
+            clauses.append("c.ref_count > 0")
+        if after_chunk_id is not None:
+            clauses.append("c.chunk_id > ?")
+            params.append(after_chunk_id.lower())
+        if stale_before is not None:
+            ts_str = _format_dt(stale_before)
+            if include_unhealthy:
+                clauses.append(
+                    "(c.last_scrubbed_at IS NULL OR c.last_scrubbed_at < ? OR EXISTS ("
+                    "SELECT 1 FROM shard_placements sp "
+                    "WHERE sp.chunk_id = c.chunk_id AND sp.status != ?"
+                    "))"
+                )
+                params.extend([ts_str, ShardStatus.HEALTHY.value])
+            else:
+                clauses.append("(c.last_scrubbed_at IS NULL OR c.last_scrubbed_at < ?)")
+                params.append(ts_str)
+
+        where_sql = " AND ".join(clauses)
+        params.append(limit)
+
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                f"SELECT c.chunk_id FROM chunks c WHERE {where_sql} ORDER BY c.chunk_id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            result: list[ChunkDescriptor] = []
+            for row in rows:
+                desc = self._load_chunk(conn, str(row["chunk_id"]), include_sweeping=False)
+                if desc is not None:
+                    result.append(desc)
+            return result
+
+    def mark_chunk_scrubbed(
+        self,
+        chunk_id: str,
+        *,
+        scrubbed_at: datetime | None = None,
+    ) -> bool:
+        """Record the latest successful scrub timestamp for a live chunk."""
+        normalized_id = chunk_id.lower()
+        ts = normalize_utc(scrubbed_at) if scrubbed_at is not None else utc_now()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE chunks
+                SET last_scrubbed_at = ?
+                WHERE chunk_id = ? AND gc_state = 'live'
+                """,
+                (_format_dt(ts), normalized_id),
+            )
+            return cur.rowcount > 0
+
+    def update_shard_placement(
+        self,
+        chunk_id: str,
+        shard_index: int,
+        *,
+        node_id: str | None = None,
+        shard_hash: str | None = None,
+        size_bytes: int | None = None,
+        status: ShardStatus = ShardStatus.HEALTHY,
+        verified_at: datetime | None = None,
+    ) -> ShardPlacement:
+        """Atomically update or relocate a shard placement for a chunk."""
+        normalized_id = chunk_id.lower()
+        ts = normalize_utc(verified_at) if verified_at is not None else utc_now()
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM shard_placements
+                WHERE chunk_id = ? AND shard_index = ?
+                """,
+                (normalized_id, shard_index),
+            ).fetchone()
+            if existing is None:
+                raise CatalogError(
+                    f"shard placement ({normalized_id}, {shard_index}) does not exist"
+                )
+
+            target_node = str(existing["node_id"]) if node_id is None else node_id
+            if node_id is not None:
+                node_row = conn.execute(
+                    "SELECT 1 FROM nodes WHERE node_id = ?",
+                    (target_node,),
+                ).fetchone()
+                if node_row is None:
+                    raise NodeNotFoundError(
+                        f"target repair node {target_node!r} is not registered"
+                    )
+
+            next_hash = str(existing["shard_hash"]) if shard_hash is None else shard_hash.lower()
+            next_size = int(existing["size_bytes"]) if size_bytes is None else size_bytes
+            if next_size < 0:
+                raise CatalogError("size_bytes must be non-negative")
+
+            conn.execute(
+                """
+                UPDATE shard_placements
+                SET node_id = ?, shard_hash = ?, size_bytes = ?, status = ?, verified_at = ?
+                WHERE chunk_id = ? AND shard_index = ?
+                """,
+                (
+                    target_node,
+                    next_hash,
+                    next_size,
+                    status.value,
+                    _format_dt(ts),
+                    normalized_id,
+                    shard_index,
+                ),
+            )
+            if status == ShardStatus.HEALTHY:
+                conn.execute(
+                    "UPDATE chunks SET last_scrubbed_at = ? WHERE chunk_id = ?",
+                    (_format_dt(ts), normalized_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM shard_placements WHERE chunk_id = ? AND shard_index = ?",
+                (normalized_id, shard_index),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_shard(updated)
+
+    def list_node_placed_shards(self, node_id: str) -> set[tuple[str, int]]:
+        """Return all (chunk_id, shard_index) pairs currently assigned to node_id."""
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT chunk_id, shard_index FROM shard_placements WHERE node_id = ?",
+                (node_id,),
+            ).fetchall()
+            active = {(str(row["chunk_id"]), int(row["shard_index"])) for row in rows}
+            cand_rows = conn.execute(
+                "SELECT chunk_id, shards_json FROM gc_candidates WHERE state IN ('marked', 'shards_deleted')"
+            ).fetchall()
+            for row in cand_rows:
+                cid = str(row["chunk_id"])
+                for item in json.loads(str(row["shards_json"])):
+                    if item["node_id"] == node_id:
+                        active.add((cid, int(item["shard_index"])))
+            return active
+
+    def begin_gc_mark(
+        self,
+        *,
+        grace_epochs: int = 1,
+        before_epoch: int | None = None,
+        max_chunks: int | None = None,
+        reconcile_ref_counts: bool = True,
+    ) -> tuple[GCRunRecord, tuple[str, ...]]:
+        """Execute Phase 1 (Mark): purge expired tombstones and checkpoint sweep candidates."""
+        if grace_epochs < 0:
+            raise CatalogError("grace_epochs must be >= 0")
+        if before_epoch is not None and before_epoch < 1:
+            raise CatalogError("before_epoch must be >= 1")
+        if max_chunks is not None and max_chunks < 1:
+            raise CatalogError("max_chunks must be >= 1")
+
+        now = utc_now()
+        now_str = _format_dt(now)
+        run_id = uuid.uuid4().hex
+
+        with self._write_tx() as conn:
+            epoch_row = conn.execute(
+                "SELECT value FROM catalog_meta WHERE key = 'current_epoch'"
+            ).fetchone()
+            current_epoch = int(epoch_row["value"]) if epoch_row is not None else 1
+            cutoff_epoch = (
+                before_epoch
+                if before_epoch is not None
+                else max(1, current_epoch - grace_epochs + 1)
+            )
+
+            tombstones_purged = self._purge_expired_tombstones_in_tx(
+                conn,
+                before_epoch=cutoff_epoch,
+                reconcile_ref_counts=reconcile_ref_counts,
+            )
+
+            if max_chunks is not None:
+                cand_rows = conn.execute(
+                    """
+                    SELECT chunk_id FROM chunks
+                    WHERE ref_count = 0 AND gc_state = 'live'
+                    ORDER BY created_at ASC, chunk_id ASC
+                    LIMIT ?
+                    """,
+                    (max_chunks,),
+                ).fetchall()
+            else:
+                cand_rows = conn.execute(
+                    """
+                    SELECT chunk_id FROM chunks
+                    WHERE ref_count = 0 AND gc_state = 'live'
+                    ORDER BY created_at ASC, chunk_id ASC
+                    """
+                ).fetchall()
+
+            marked_ids = tuple(str(row["chunk_id"]) for row in cand_rows)
+            phase = GCRunPhase.SWEEPING if marked_ids else GCRunPhase.COMPLETED
+            completed_at = None if marked_ids else now_str
+
+            conn.execute(
+                """
+                INSERT INTO gc_runs (
+                    run_id, phase, cutoff_epoch, grace_epochs, started_at,
+                    mark_completed_at, completed_at, tombstones_purged, chunks_marked
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    phase.value,
+                    cutoff_epoch,
+                    grace_epochs,
+                    now_str,
+                    now_str,
+                    completed_at,
+                    tombstones_purged,
+                    len(marked_ids),
+                ),
+            )
+
+            for cid in marked_ids:
+                shard_rows = conn.execute(
+                    """
+                    SELECT shard_index, node_id, shard_hash, size_bytes
+                    FROM shard_placements
+                    WHERE chunk_id = ?
+                    ORDER BY shard_index ASC
+                    """,
+                    (cid,),
+                ).fetchall()
+                shard_payload = [
+                    {
+                        "shard_index": int(s["shard_index"]),
+                        "node_id": str(s["node_id"]),
+                        "shard_hash": str(s["shard_hash"]),
+                        "size_bytes": int(s["size_bytes"]),
+                    }
+                    for s in shard_rows
+                ]
+                conn.execute(
+                    """
+                    UPDATE chunks
+                    SET gc_state = 'sweeping', gc_run_id = ?
+                    WHERE chunk_id = ? AND ref_count = 0 AND gc_state = 'live'
+                    """,
+                    (run_id, cid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO gc_candidates (
+                        run_id, chunk_id, state, shards_json, shards_deleted, bytes_reclaimed
+                    ) VALUES (?, ?, ?, ?, 0, 0)
+                    """,
+                    (
+                        run_id,
+                        cid,
+                        GCCandidateState.MARKED.value,
+                        json.dumps(shard_payload, separators=(",", ":")),
+                    ),
+                )
+
+            run_row = conn.execute(
+                "SELECT * FROM gc_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            assert run_row is not None
+            return self._row_to_gc_run(run_row), marked_ids
+
+    def list_gc_runs(
+        self,
+        *,
+        phase: GCRunPhase | None = None,
+        limit: int = 100,
+    ) -> list[GCRunRecord]:
+        """List persisted GC runs ordered oldest first."""
+        if limit < 0:
+            raise CatalogError("limit must be non-negative")
+        with self._read_tx() as conn:
+            if phase is None:
+                rows = conn.execute(
+                    "SELECT * FROM gc_runs ORDER BY started_at ASC, run_id ASC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gc_runs WHERE phase = ? ORDER BY started_at ASC, run_id ASC LIMIT ?",
+                    (phase.value, limit),
+                ).fetchall()
+            return [self._row_to_gc_run(row) for row in rows]
+
+    def get_gc_run(self, run_id: str) -> GCRunRecord | None:
+        """Retrieve a single persisted GC run checkpoint by ID."""
+        with self._read_tx() as conn:
+            row = conn.execute("SELECT * FROM gc_runs WHERE run_id = ?", (run_id,)).fetchone()
+            return self._row_to_gc_run(row) if row is not None else None
+
+    def list_gc_candidates(
+        self,
+        run_id: str,
+        *,
+        states: Sequence[GCCandidateState] | None = None,
+    ) -> list[GCCandidateRecord]:
+        """List per-chunk candidates for a GC run."""
+        with self._read_tx() as conn:
+            if states:
+                placeholders = ",".join("?" for _ in states)
+                params: list[object] = [run_id, *(s.value for s in states)]
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM gc_candidates
+                    WHERE run_id = ? AND state IN ({placeholders})
+                    ORDER BY chunk_id ASC
+                    """,
+                    params,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gc_candidates WHERE run_id = ? ORDER BY chunk_id ASC",
+                    (run_id,),
+                ).fetchall()
+            return [self._row_to_gc_candidate(row) for row in rows]
+
+    def is_chunk_owned_by_gc_run(self, run_id: str, chunk_id: str) -> bool:
+        """Return True if chunk_id is currently marked for sweeping by run_id with zero refs."""
+        with self._read_tx() as conn:
+            row = conn.execute(
+                "SELECT ref_count, gc_state, gc_run_id FROM chunks WHERE chunk_id = ?",
+                (chunk_id.lower(),),
+            ).fetchone()
+            if row is None:
+                return False
+            return (
+                int(row["ref_count"]) == 0
+                and str(row["gc_state"]) == "sweeping"
+                and row["gc_run_id"] == run_id
+            )
+
+    def record_gc_candidate_progress(
+        self,
+        run_id: str,
+        chunk_id: str,
+        *,
+        pending_shards: Sequence[GCCandidateShard],
+        shards_deleted_delta: int,
+        bytes_reclaimed_delta: int,
+    ) -> GCCandidateRecord:
+        """Checkpoint shard deletion progress for a GC candidate mid-sweep."""
+        cid = chunk_id.lower()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM gc_candidates WHERE run_id = ? AND chunk_id = ?",
+                (run_id, cid),
+            ).fetchone()
+            if row is None:
+                raise CatalogError(f"GC candidate ({run_id}, {cid}) does not exist")
+
+            current_state = GCCandidateState(row["state"])
+            if current_state in (GCCandidateState.RECLAIMED, GCCandidateState.SUPERSEDED):
+                return self._row_to_gc_candidate(row)
+
+            next_state = (
+                GCCandidateState.SHARDS_DELETED
+                if len(pending_shards) == 0
+                else GCCandidateState.MARKED
+            )
+            serialized = json.dumps(
+                [s.model_dump(mode="json") for s in pending_shards],
+                separators=(",", ":"),
+            )
+            conn.execute(
+                """
+                UPDATE gc_candidates
+                SET state = ?, shards_json = ?,
+                    shards_deleted = shards_deleted + ?,
+                    bytes_reclaimed = bytes_reclaimed + ?
+                WHERE run_id = ? AND chunk_id = ?
+                """,
+                (
+                    next_state.value,
+                    serialized,
+                    shards_deleted_delta,
+                    bytes_reclaimed_delta,
+                    run_id,
+                    cid,
+                ),
+            )
+            if shards_deleted_delta or bytes_reclaimed_delta:
+                conn.execute(
+                    """
+                    UPDATE gc_runs
+                    SET shards_deleted = shards_deleted + ?,
+                        bytes_reclaimed = bytes_reclaimed + ?
+                    WHERE run_id = ?
+                    """,
+                    (shards_deleted_delta, bytes_reclaimed_delta, run_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM gc_candidates WHERE run_id = ? AND chunk_id = ?",
+                (run_id, cid),
+            ).fetchone()
+            assert updated is not None
+            return self._row_to_gc_candidate(updated)
+
+    def finalize_swept_chunk(self, run_id: str, chunk_id: str) -> GCCandidateState:
+        """Delete a swept chunk row if still unreferenced and owned by run_id."""
+        cid = chunk_id.lower()
+        with self._write_tx() as conn:
+            cand_row = conn.execute(
+                "SELECT state FROM gc_candidates WHERE run_id = ? AND chunk_id = ?",
+                (run_id, cid),
+            ).fetchone()
+            if cand_row is None:
+                raise CatalogError(f"GC candidate ({run_id}, {cid}) does not exist")
+
+            existing_state = GCCandidateState(cand_row["state"])
+            if existing_state in (GCCandidateState.RECLAIMED, GCCandidateState.SUPERSEDED):
+                return existing_state
+
+            cur = conn.execute(
+                """
+                DELETE FROM chunks
+                WHERE chunk_id = ? AND ref_count = 0 AND gc_state = 'sweeping' AND gc_run_id = ?
+                """,
+                (cid, run_id),
+            )
+            if cur.rowcount == 1:
+                conn.execute(
+                    "UPDATE gc_candidates SET state = ? WHERE run_id = ? AND chunk_id = ?",
+                    (GCCandidateState.RECLAIMED.value, run_id, cid),
+                )
+                conn.execute(
+                    "UPDATE gc_runs SET chunks_swept = chunks_swept + 1 WHERE run_id = ?",
+                    (run_id,),
+                )
+                return GCCandidateState.RECLAIMED
+
+            chunk_row = conn.execute(
+                "SELECT ref_count, gc_state, gc_run_id FROM chunks WHERE chunk_id = ?",
+                (cid,),
+            ).fetchone()
+            if chunk_row is None:
+                conn.execute(
+                    "UPDATE gc_candidates SET state = ? WHERE run_id = ? AND chunk_id = ?",
+                    (GCCandidateState.RECLAIMED.value, run_id, cid),
+                )
+                conn.execute(
+                    "UPDATE gc_runs SET chunks_swept = chunks_swept + 1 WHERE run_id = ?",
+                    (run_id,),
+                )
+                return GCCandidateState.RECLAIMED
+
+            conn.execute(
+                "UPDATE gc_candidates SET state = ? WHERE run_id = ? AND chunk_id = ?",
+                (GCCandidateState.SUPERSEDED.value, run_id, cid),
+            )
+            conn.execute(
+                "UPDATE gc_runs SET chunks_superseded = chunks_superseded + 1 WHERE run_id = ?",
+                (run_id,),
+            )
+            return GCCandidateState.SUPERSEDED
+
+    def complete_gc_run_if_done(self, run_id: str) -> GCRunRecord:
+        """Transition a GC run to COMPLETED once no candidates remain pending."""
+        now_str = _format_dt(utc_now())
+        with self._write_tx() as conn:
+            remaining_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM gc_candidates
+                WHERE run_id = ? AND state IN ('marked', 'shards_deleted')
+                """,
+                (run_id,),
+            ).fetchone()
+            remaining = int(remaining_row["cnt"]) if remaining_row is not None else 0
+            if remaining == 0:
+                conn.execute(
+                    """
+                    UPDATE gc_runs
+                    SET phase = ?, completed_at = COALESCE(completed_at, ?)
+                    WHERE run_id = ?
+                    """,
+                    (GCRunPhase.COMPLETED.value, now_str, run_id),
+                )
+            run_row = conn.execute(
+                "SELECT * FROM gc_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise CatalogError(f"GC run {run_id!r} does not exist")
+            return self._row_to_gc_run(run_row)
 
     def get_chunk_ref_count(self, chunk_id: str) -> int:
         """Return the current reference count of a chunk (0 if missing)."""
@@ -1084,9 +1700,17 @@ class MetadataCatalog:
             deleted_epoch=int(row["deleted_epoch"]) if row["deleted_epoch"] is not None else None,
         )
 
-    def _load_chunk(self, conn: sqlite3.Connection, chunk_id: str) -> ChunkDescriptor | None:
+    def _load_chunk(
+        self,
+        conn: sqlite3.Connection,
+        chunk_id: str,
+        *,
+        include_sweeping: bool = True,
+    ) -> ChunkDescriptor | None:
         row = conn.execute("SELECT * FROM chunks WHERE chunk_id = ?", (chunk_id,)).fetchone()
         if row is None:
+            return None
+        if not include_sweeping and str(row["gc_state"]) != "live":
             return None
 
         shard_rows = conn.execute(
@@ -1139,4 +1763,39 @@ class MetadataCatalog:
             size_bytes=int(row["size_bytes"]),
             status=ShardStatus(row["status"]),
             verified_at=_parse_dt(str(row["verified_at"])) if row["verified_at"] else None,
+        )
+
+    @staticmethod
+    def _row_to_gc_run(row: sqlite3.Row) -> GCRunRecord:
+        return GCRunRecord(
+            run_id=str(row["run_id"]),
+            phase=GCRunPhase(row["phase"]),
+            cutoff_epoch=int(row["cutoff_epoch"]),
+            grace_epochs=int(row["grace_epochs"]),
+            started_at=_parse_dt(str(row["started_at"])),
+            mark_completed_at=(
+                _parse_dt(str(row["mark_completed_at"])) if row["mark_completed_at"] else None
+            ),
+            completed_at=_parse_dt(str(row["completed_at"])) if row["completed_at"] else None,
+            tombstones_purged=int(row["tombstones_purged"]),
+            chunks_marked=int(row["chunks_marked"]),
+            chunks_swept=int(row["chunks_swept"]),
+            chunks_superseded=int(row["chunks_superseded"]),
+            shards_deleted=int(row["shards_deleted"]),
+            bytes_reclaimed=int(row["bytes_reclaimed"]),
+        )
+
+    @staticmethod
+    def _row_to_gc_candidate(row: sqlite3.Row) -> GCCandidateRecord:
+        pending = tuple(
+            GCCandidateShard.model_validate(item)
+            for item in json.loads(str(row["shards_json"]))
+        )
+        return GCCandidateRecord(
+            run_id=str(row["run_id"]),
+            chunk_id=str(row["chunk_id"]),
+            state=GCCandidateState(row["state"]),
+            pending_shards=pending,
+            shards_deleted=int(row["shards_deleted"]),
+            bytes_reclaimed=int(row["bytes_reclaimed"]),
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from parityfs.cluster.coordinator import ClusterCoordinator
+from parityfs.cluster.coordinator import ClusterCoordinator, ReadRepairReport
 from parityfs.cluster.node import (
     NodeHealth,
     ShardMetadata,
@@ -15,6 +15,7 @@ from parityfs.cluster.node import (
 __all__ = [
     "ClusterCoordinator",
     "NodeHealth",
+    "ReadRepairReport",
     "ShardMetadata",
     "ShardNodeConfig",
     "ShardNodeServer",

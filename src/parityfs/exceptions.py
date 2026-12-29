@@ -91,6 +91,10 @@ class ShardCorruptError(ClusterError):
     """Raised when a shard fails checksum or size verification."""
 
 
+class ShardConflictError(ClusterError):
+    """Raised when a conditional shard deletion mismatches the stored shard hash."""
+
+
 class CapacityExceededError(ClusterError):
     """Raised when writing a shard would exceed a node's configured capacity."""
 
@@ -101,3 +105,11 @@ class NodeUnavailableError(ClusterError):
 
 class InsufficientNodesError(ClusterError):
     """Raised when too few online nodes are available for the erasure policy."""
+
+
+class ScrubberError(ParityFSError):
+    """Raised when the bit-rot scrubber encounters invalid configuration or state."""
+
+
+class GCError(ParityFSError):
+    """Raised when mark-and-sweep garbage collection encounters invalid configuration or state."""

@@ -5,18 +5,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import TypeAlias
+from typing import Literal, TypeAlias
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
 from parityfs.chunking.fastcdc import chunk_data
-from parityfs.cluster.node import NodeHealth, ShardMetadata
+from parityfs.cluster._shard_io import (
+    ShardFetchOutcome,
+    fetch_verified_shard,
+    hrw_rank_nodes,
+    put_verified_shard,
+    reconstruct_and_verify_shards,
+    repair_chunk_shards,
+)
+from parityfs.cluster.node import NodeHealth
 from parityfs.crypto.envelope import KeyRing
 from parityfs.erasure.reed_solomon import ReedSolomonCodec
 from parityfs.exceptions import (
     AuthenticationError,
+    CatalogError,
     ChunkConflictError,
     ClusterError,
     InsufficientNodesError,
@@ -38,10 +47,23 @@ from parityfs.models import (
     ObjectManifest,
     ShardPlacement,
     ShardStatus,
-    utc_now,
 )
 
 BufferLike: TypeAlias = bytes | bytearray | memoryview
+
+
+class ReadRepairReport(BaseModel):
+    """Summary of shard anomalies detected and healed during object reads."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    chunks_checked: int = Field(default=0, ge=0)
+    chunks_repaired: int = Field(default=0, ge=0)
+    corrupt_shards_found: int = Field(default=0, ge=0)
+    missing_shards_found: int = Field(default=0, ge=0)
+    shards_repaired: int = Field(default=0, ge=0)
+    shards_relocated: int = Field(default=0, ge=0)
+    repair_failures: int = Field(default=0, ge=0)
 
 
 def _to_bytes(data: BufferLike) -> bytes:
@@ -53,11 +75,6 @@ def _to_bytes(data: BufferLike) -> bytes:
         view = data.cast("B") if data.format != "B" else data
         return view.tobytes()
     raise TypeError(f"expected bytes-like object, got {type(data).__name__}")
-
-
-def _hrw_score(chunk_id: str, node_id: str) -> bytes:
-    payload = f"{chunk_id}:{node_id}".encode("utf-8")
-    return hashlib.blake2b(payload, digest_size=16).digest()
 
 
 class ClusterCoordinator:
@@ -74,6 +91,8 @@ class ClusterCoordinator:
         request_timeout: float = 10.0,
         max_concurrency: int = 16,
         allow_degraded_writes: bool = False,
+        auto_read_repair: bool = True,
+        relocate_on_read_repair: bool = False,
     ) -> None:
         if request_timeout <= 0:
             raise ClusterError("request_timeout must be > 0")
@@ -92,7 +111,11 @@ class ClusterCoordinator:
         )
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._allow_degraded_writes = allow_degraded_writes
+        self._auto_read_repair = auto_read_repair
+        self._relocate_on_read_repair = relocate_on_read_repair
         self._chunk_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        self._last_read_repair: ReadRepairReport | None = None
+        self._cumulative_read_repair = ReadRepairReport()
         self._closed = False
 
     @property
@@ -114,6 +137,16 @@ class ClusterCoordinator:
     def chunking(self) -> ChunkingConfig:
         """Default chunking policy."""
         return self._chunking
+
+    @property
+    def last_read_repair(self) -> ReadRepairReport | None:
+        """Read-repair summary from the most recent get_object call."""
+        return self._last_read_repair
+
+    @property
+    def read_repair_stats(self) -> ReadRepairReport:
+        """Cumulative read-repair counters across the coordinator's lifetime."""
+        return self._cumulative_read_repair
 
     async def __aenter__(self) -> ClusterCoordinator:
         return self
@@ -205,26 +238,7 @@ class ClusterCoordinator:
         exclude_node_ids: set[str] | None = None,
     ) -> list[NodeRecord]:
         pool = list(candidates) if candidates is not None else self._catalog.list_nodes(NodeStatus.ONLINE)
-        excluded = exclude_node_ids or set()
-        eligible = [node for node in pool if node.node_id not in excluded]
-        if not eligible:
-            return []
-
-        scores = {node.node_id: _hrw_score(chunk_id, node.node_id) for node in eligible}
-        # Rank base order descending by HRW digest, then pick iteratively to spread zones.
-        remaining = sorted(eligible, key=lambda n: scores[n.node_id], reverse=True)
-        zone_counts: Counter[str] = Counter()
-        selected: list[NodeRecord] = []
-
-        while remaining:
-            min_zone_count = min(zone_counts[node.zone] for node in remaining)
-            for idx, node in enumerate(remaining):
-                if zone_counts[node.zone] == min_zone_count:
-                    selected.append(remaining.pop(idx))
-                    zone_counts[node.zone] += 1
-                    break
-
-        return selected
+        return hrw_rank_nodes(chunk_id, pool, exclude_node_ids=exclude_node_ids)
 
     @contextlib.asynccontextmanager
     async def _acquire_chunk_locks(self, chunk_ids: Sequence[str]) -> AsyncIterator[None]:
@@ -397,9 +411,30 @@ class ClusterCoordinator:
         version_id: int | None = None,
         include_tombstoned: bool = False,
         expected_aad_context: str | None = None,
+        read_repair: bool | None = None,
     ) -> bytes:
-        """Fetch, verify, RS-recover if degraded, decrypt, and reassemble an object."""
+        """Fetch, verify, RS-recover, inline read-repair if enabled, and reassemble an object."""
+        data, _ = await self.get_object_with_report(
+            object_key,
+            version_id=version_id,
+            include_tombstoned=include_tombstoned,
+            expected_aad_context=expected_aad_context,
+            read_repair=read_repair,
+        )
+        return data
+
+    async def get_object_with_report(
+        self,
+        object_key: str,
+        *,
+        version_id: int | None = None,
+        include_tombstoned: bool = False,
+        expected_aad_context: str | None = None,
+        read_repair: bool | None = None,
+    ) -> tuple[bytes, ReadRepairReport]:
+        """Fetch and verify an object, returning its bytes and a ReadRepairReport."""
         self._ensure_open()
+        effective_repair = self._auto_read_repair if read_repair is None else read_repair
         inspection = self._catalog.inspect_manifest(
             object_key,
             version_id=version_id,
@@ -411,22 +446,26 @@ class ClusterCoordinator:
         if manifest.size_bytes == 0:
             if hashlib.sha256(b"").hexdigest() != manifest.content_sha256:
                 raise AuthenticationError("empty manifest content_sha256 mismatch")
-            return b""
+            empty_report = ReadRepairReport()
+            self._last_read_repair = empty_report
+            return b"", empty_report
 
         nodes_by_id = {node.node_id: node for node in self._catalog.list_nodes()}
         unique_descriptors = list(inspection.chunks.values())
-        decoded_chunks = await asyncio.gather(
+        chunk_results = await asyncio.gather(
             *(
                 self._fetch_and_decode_chunk(
                     desc,
                     nodes_by_id,
                     expected_aad_context=expected_aad_context,
+                    read_repair=effective_repair,
                 )
                 for desc in unique_descriptors
             )
         )
         plaintext_by_id = {
-            desc.chunk_id: data for desc, data in zip(unique_descriptors, decoded_chunks, strict=True)
+            desc.chunk_id: data
+            for desc, (data, _) in zip(unique_descriptors, chunk_results, strict=True)
         }
 
         assembled = b"".join(plaintext_by_id[entry.chunk_id] for entry in manifest.chunks)
@@ -436,7 +475,32 @@ class ClusterCoordinator:
             )
         if hashlib.sha256(assembled).hexdigest() != manifest.content_sha256:
             raise AuthenticationError(f"object {object_key!r} SHA-256 verification failed")
-        return assembled
+
+        chunk_reports = [report for _, report in chunk_results]
+        summary = ReadRepairReport(
+            chunks_checked=sum(r.chunks_checked for r in chunk_reports),
+            chunks_repaired=sum(r.chunks_repaired for r in chunk_reports),
+            corrupt_shards_found=sum(r.corrupt_shards_found for r in chunk_reports),
+            missing_shards_found=sum(r.missing_shards_found for r in chunk_reports),
+            shards_repaired=sum(r.shards_repaired for r in chunk_reports),
+            shards_relocated=sum(r.shards_relocated for r in chunk_reports),
+            repair_failures=sum(r.repair_failures for r in chunk_reports),
+        )
+        self._last_read_repair = summary
+        self._cumulative_read_repair = ReadRepairReport(
+            chunks_checked=self._cumulative_read_repair.chunks_checked + summary.chunks_checked,
+            chunks_repaired=self._cumulative_read_repair.chunks_repaired + summary.chunks_repaired,
+            corrupt_shards_found=(
+                self._cumulative_read_repair.corrupt_shards_found + summary.corrupt_shards_found
+            ),
+            missing_shards_found=(
+                self._cumulative_read_repair.missing_shards_found + summary.missing_shards_found
+            ),
+            shards_repaired=self._cumulative_read_repair.shards_repaired + summary.shards_repaired,
+            shards_relocated=self._cumulative_read_repair.shards_relocated + summary.shards_relocated,
+            repair_failures=self._cumulative_read_repair.repair_failures + summary.repair_failures,
+        )
+        return assembled, summary
 
     async def delete_object(
         self,
@@ -591,30 +655,14 @@ class ClusterCoordinator:
         is_parity: bool,
         shard_bytes: bytes,
     ) -> ShardPlacement:
-        shard_hash = hashlib.sha256(shard_bytes).hexdigest()
-        url = f"{node.endpoint.rstrip('/')}/shards/{chunk_id}/{shard_index}"
-        async with self._semaphore:
-            response = await self._client.put(
-                url,
-                content=shard_bytes,
-                headers={"X-Shard-Sha256": shard_hash},
-            )
-            response.raise_for_status()
-            meta = ShardMetadata.model_validate(response.json())
-
-        if meta.shard_hash != shard_hash or meta.size_bytes != len(shard_bytes):
-            raise ShardCorruptError(
-                f"node {node.node_id!r} returned mismatched metadata for ({chunk_id}, {shard_index})"
-            )
-
-        return ShardPlacement(
+        return await put_verified_shard(
+            self._client,
+            self._semaphore,
+            node,
+            chunk_id=chunk_id,
             shard_index=shard_index,
             is_parity=is_parity,
-            node_id=node.node_id,
-            shard_hash=shard_hash,
-            size_bytes=len(shard_bytes),
-            status=ShardStatus.HEALTHY,
-            verified_at=meta.stored_at,
+            shard_bytes=shard_bytes,
         )
 
     async def _cleanup_uploaded_shards(
@@ -641,7 +689,8 @@ class ClusterCoordinator:
         nodes_by_id: Mapping[str, NodeRecord],
         *,
         expected_aad_context: str | None,
-    ) -> bytes:
+        read_repair: bool,
+    ) -> tuple[bytes, ReadRepairReport]:
         k = desc.erasure.data_shards
         total = desc.erasure.total_shards
         if len(desc.shards) < k:
@@ -663,6 +712,7 @@ class ClusterCoordinator:
 
         ordered = sorted(desc.shards, key=_priority_key)
         shard_slots: list[bytes | None] = [None] * total
+        outcomes_by_index: dict[int, ShardFetchOutcome] = {}
         valid_count = 0
 
         async def _fetch_batch(batch: Sequence[ShardPlacement]) -> None:
@@ -671,14 +721,22 @@ class ClusterCoordinator:
                 return
             fetched = await asyncio.gather(
                 *(
-                    self._fetch_single_shard(placement, nodes_by_id.get(placement.node_id), desc.chunk_id)
+                    fetch_verified_shard(
+                        self._client,
+                        self._semaphore,
+                        nodes_by_id.get(placement.node_id),
+                        desc.chunk_id,
+                        placement,
+                    )
                     for placement in batch
                 )
             )
-            for shard_idx, payload in fetched:
-                if payload is not None and shard_slots[shard_idx] is None:
-                    shard_slots[shard_idx] = payload
-                    valid_count += 1
+            for outcome in fetched:
+                outcomes_by_index[outcome.shard_index] = outcome
+                if outcome.outcome == "healthy" and outcome.payload is not None:
+                    if shard_slots[outcome.shard_index] is None:
+                        shard_slots[outcome.shard_index] = outcome.payload
+                        valid_count += 1
 
         await _fetch_batch(ordered[:k])
 
@@ -694,6 +752,8 @@ class ClusterCoordinator:
             await _fetch_batch(non_offline)
             if valid_count < k and offline_fallback:
                 await _fetch_batch(offline_fallback)
+
+        self._record_detected_anomalies(desc.chunk_id, outcomes_by_index)
 
         if valid_count < k:
             raise InsufficientShardsError(
@@ -719,28 +779,118 @@ class ClusterCoordinator:
             raise ShardCorruptError(
                 f"decoded chunk {desc.chunk_id} size {len(plaintext)} != raw_size {desc.raw_size}"
             )
-        return plaintext
 
-    async def _fetch_single_shard(
+        report = await self._maybe_inline_read_repair(
+            desc,
+            shard_slots,
+            outcomes_by_index,
+            nodes_by_id,
+            enabled=read_repair,
+        )
+        return plaintext, report
+
+    def _record_detected_anomalies(
         self,
-        placement: ShardPlacement,
-        node: NodeRecord | None,
         chunk_id: str,
-    ) -> tuple[int, bytes | None]:
-        if node is None:
-            return placement.shard_index, None
-        url = f"{node.endpoint.rstrip('/')}/shards/{chunk_id}/{placement.shard_index}"
-        try:
-            async with self._semaphore:
-                response = await self._client.get(url)
-            if response.status_code != 200:
-                return placement.shard_index, None
-            body = response.content
-        except httpx.HTTPError:
-            return placement.shard_index, None
+        outcomes_by_index: Mapping[int, ShardFetchOutcome],
+    ) -> None:
+        for outcome in outcomes_by_index.values():
+            if outcome.outcome == "corrupt":
+                with contextlib.suppress(CatalogError):
+                    self._catalog.update_shard_status(
+                        chunk_id,
+                        outcome.shard_index,
+                        ShardStatus.CORRUPT,
+                    )
+            elif outcome.outcome == "missing":
+                with contextlib.suppress(CatalogError):
+                    self._catalog.update_shard_status(
+                        chunk_id,
+                        outcome.shard_index,
+                        ShardStatus.MISSING,
+                    )
 
-        if len(body) != placement.size_bytes:
-            return placement.shard_index, None
-        if hashlib.sha256(body).hexdigest() != placement.shard_hash:
-            return placement.shard_index, None
-        return placement.shard_index, body
+    async def _maybe_inline_read_repair(
+        self,
+        desc: ChunkDescriptor,
+        shard_slots: Sequence[bytes | None],
+        outcomes_by_index: Mapping[int, ShardFetchOutcome],
+        nodes_by_id: Mapping[str, NodeRecord],
+        *,
+        enabled: bool,
+    ) -> ReadRepairReport:
+        corrupt_found = sum(1 for o in outcomes_by_index.values() if o.outcome == "corrupt")
+        missing_found = sum(1 for o in outcomes_by_index.values() if o.outcome == "missing")
+        if not enabled:
+            return ReadRepairReport(
+                chunks_checked=1,
+                corrupt_shards_found=corrupt_found,
+                missing_shards_found=missing_found,
+            )
+
+        targets: list[tuple[ShardPlacement, Literal["corrupt", "missing", "unreachable", "degraded"]]] = []
+        for placement in desc.shards:
+            outcome = outcomes_by_index.get(placement.shard_index)
+            if outcome is not None:
+                if outcome.outcome == "corrupt":
+                    targets.append((placement, "corrupt"))
+                elif outcome.outcome == "missing":
+                    targets.append((placement, "missing"))
+                elif outcome.outcome == "unreachable" and self._relocate_on_read_repair:
+                    targets.append((placement, "unreachable"))
+            elif placement.status != ShardStatus.HEALTHY:
+                node = nodes_by_id.get(placement.node_id)
+                node_offline = node is not None and node.status == NodeStatus.OFFLINE
+                if not node_offline or self._relocate_on_read_repair:
+                    reason: Literal["corrupt", "missing", "degraded"] = (
+                        "corrupt"
+                        if placement.status == ShardStatus.CORRUPT
+                        else "missing"
+                        if placement.status == ShardStatus.MISSING
+                        else "degraded"
+                    )
+                    targets.append((placement, reason))
+
+        if not targets:
+            return ReadRepairReport(
+                chunks_checked=1,
+                corrupt_shards_found=corrupt_found,
+                missing_shards_found=missing_found,
+            )
+
+        async with self._acquire_chunk_locks([desc.chunk_id]):
+            current_desc = self._catalog.get_chunk(desc.chunk_id)
+            if current_desc is None:
+                return ReadRepairReport(
+                    chunks_checked=1,
+                    corrupt_shards_found=corrupt_found,
+                    missing_shards_found=missing_found,
+                )
+            reconstructed = reconstruct_and_verify_shards(
+                current_desc,
+                shard_slots,
+                verify_aead=False,
+            )
+            repair_records = await repair_chunk_shards(
+                self._catalog,
+                self._client,
+                self._semaphore,
+                current_desc,
+                reconstructed,
+                targets,
+                nodes_by_id,
+                relocate_on_failure=self._relocate_on_read_repair,
+            )
+
+        repaired = sum(1 for r in repair_records if r.outcome == "repaired")
+        relocated = sum(1 for r in repair_records if r.outcome == "relocated")
+        failures = sum(1 for r in repair_records if r.outcome == "repair_failed")
+        return ReadRepairReport(
+            chunks_checked=1,
+            chunks_repaired=1 if (repaired + relocated) > 0 else 0,
+            corrupt_shards_found=corrupt_found,
+            missing_shards_found=missing_found,
+            shards_repaired=repaired,
+            shards_relocated=relocated,
+            repair_failures=failures,
+        )
