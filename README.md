@@ -8,30 +8,37 @@ FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distrib
 - **`parityfs.crypto.envelope`**: ChaCha20-Poly1305 AEAD chunk sealing and opening (`seal_chunk`, `open_chunk`, self-contained `PFSE` v1 binary envelopes via `seal_envelope`/`open_envelope`), length-prefixed AAD metadata binding (`build_aad`), HKDF-SHA256 subkey derivation (`derive_subkey`), keyed BLAKE2b chunk addressing (`compute_chunk_address`, `verify_chunk_address`), and thread-safe key-rotation management (`KeyRing`, `KeyRotationMetadata`, `KeyVersionRecord`, `KeyStatus`).
 - **`parityfs.erasure.gf256`**: GF(2^8) finite-field arithmetic over primitive polynomial `0x11D` (`add`, `sub`, `mul`, `div`, `inv`, `pow`, precomputed `EXP_TABLE`/`LOG_TABLE`/`MUL_TABLE`), vectorized byte-region operations (`xor_into`, `mul_region`, `mul_add_into`), and Gauss-Jordan matrix inversion (`invert_matrix`, `matmul`).
 - **`parityfs.erasure.reed_solomon`**: Systematic Cauchy Reed-Solomon `(k, m)` codec (`ReedSolomonCodec`, `build_cauchy_matrix`, `build_encoding_matrix`, `rs_encode`, `rs_decode`, `rs_reconstruct`) supporting arbitrary `k + m <= 255` profiles, zero-padded chunk encoding, and Gaussian elimination recovery for any up to `m` missing data or parity shards.
-- **`parityfs.models`**: Strict frozen Pydantic v2 domain models (`ObjectManifest`, `ManifestChunkEntry`, `ChunkDescriptor`, `ErasureConfig`, `ChunkingConfig`, `EncryptionEnvelopeMeta`, `ShardPlacement`, `NodeRecord`, `CatalogStats`) with UTC timestamp, object key, nonce, and hex digest validation.
+- **`parityfs.models`**: Strict frozen Pydantic v2 domain models (`ObjectManifest`, `ManifestChunkEntry`, `ChunkDescriptor`, `ErasureConfig`, `ChunkingConfig`, `EncryptionEnvelopeMeta`, `ShardPlacement`, `NodeRecord`, `CatalogStats`, `GCRunRecord`, `GCCandidateRecord`, `GCCandidateShard`) with UTC timestamp, object key, nonce, and hex digest validation.
 - **`parityfs.metadata.manifest`**: Manifest slice assembly (`build_manifest`, `ChunkInput`), chunk-to-policy verification (`verify_manifest_integrity`), and canonical JSON round-tripping (`serialize_manifest`, `deserialize_manifest`).
-- **`parityfs.metadata.catalog`**: Thread-safe SQLite WAL metadata catalog (`MetadataCatalog`) supporting monotonic epoch tracking, storage node registration, optimistic-concurrency versioned object manifests, chunk deduplication reference counting, shard placement/status tracking, tombstoning, and unreferenced chunk reclamation.
-- **`parityfs.cluster.node`**: FastAPI shard server (`ShardNodeServer`, `ShardNodeConfig`, `ShardStore`, `create_node_app`, `ShardMetadata`, `NodeHealth`) providing atomic on-disk shard persistence, `X-Shard-Sha256` validation, capacity tracking, and on-read bit-rot checks.
-- **`parityfs.cluster.coordinator`**: Async striped cluster coordinator (`ClusterCoordinator`) combining FastCDC chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD sealing, Cauchy RS `(k, m)` encoding, zone-aware Rendezvous Hashing placement, parallel `httpx` shard PUT/GET, and degraded-mode recovery across up to `m` unavailable or corrupt nodes.
-- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`).
+- **`parityfs.metadata.catalog`**: Thread-safe SQLite WAL metadata catalog (`MetadataCatalog`) supporting monotonic epoch tracking, storage node registration, optimistic-concurrency versioned object manifests, chunk deduplication reference counting, shard placement/status tracking, tombstoning, scrub staleness queries, and persisted two-phase GC checkpoints.
+- **`parityfs.cluster.node`**: FastAPI shard server (`ShardNodeServer`, `ShardNodeConfig`, `ShardStore`, `create_node_app`, `ShardMetadata`, `NodeHealth`) providing atomic on-disk shard persistence, `X-Shard-Sha256` validation, conditional hash-guarded deletes, capacity tracking, and on-read bit-rot checks.
+- **`parityfs.cluster.coordinator`**: Async striped cluster coordinator (`ClusterCoordinator`, `ReadRepairReport`) combining FastCDC chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD sealing, Cauchy RS `(k, m)` encoding, zone-aware Rendezvous Hashing placement, parallel `httpx` shard PUT/GET, degraded-mode recovery across up to `m` unavailable or corrupt nodes, and automatic inline read-repair.
+- **`parityfs.scrubber`**: Deep bit-rot scrubber (`BitRotScrubber`, `ScrubReport`, `ChunkScrubResult`, `ShardCheckResult`, `ScrubStatus`) verifying shard payloads against catalog SHA-256 digests, repairing corrupt or missing shards in-place after RS/AEAD verification, relocating shards off dead nodes onto spare nodes, and running optional periodic background passes.
+- **`parityfs.gc.reclaimer`**: Two-phase crash-safe garbage collector (`MarkSweepReclaimer`, `GCReport`, `MarkResult`, `SweepResult`, `OrphanSweepResult`) enforcing tombstone grace epochs, reconciling manifest reachability, deleting physical shards idempotently across nodes with hash guards, recovering interrupted sweeps, and cleaning orphaned node shards.
+- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `ShardConflictError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`, `ScrubberError`, `GCError`).
 
-Next components in progress: background bit-rot scrubber and GC reclaimer, chaos fault-injection suite, and CLI.
+Next components in progress: chaos fault-injection suite and CLI.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Client["Caller / Async Client"] --> Coord["ClusterCoordinator (Striped Async PUT/GET)"]
+    Client["Caller / Async Client"] --> Coord["ClusterCoordinator (Striped PUT/GET + Read-Repair)"]
     Coord --> Chunker["FastCDCChunker (64-bit Gear + Normalized Split)"]
     Chunker --> Crypto["KeyRing (Keyed BLAKE2b + ChaCha20-Poly1305 AEAD)"]
     Crypto --> Codec["ReedSolomonCodec (Cauchy GF(2^8) k+m)"]
     Codec --> Slice["build_manifest() & verify_manifest_integrity()"]
     Slice --> Catalog["MetadataCatalog (SQLite WAL)"]
     Coord -->|Parallel httpx| Nodes["ShardNodeServer Cluster (FastAPI + ShardStore)"]
+    Scrubber["BitRotScrubber (Deep Verify & Heal)"] --> Catalog
+    Scrubber -->|Verify & Repair| Nodes
+    GC["MarkSweepReclaimer (Two-Phase GC)"] --> Catalog
+    GC -->|Guarded DELETE| Nodes
     Catalog --> Meta[(manifests & manifest_chunks)]
     Catalog --> Chunks[(chunks & ref_count)]
     Catalog --> Shards[(shard_placements)]
     Catalog --> NodeReg[(nodes registry)]
+    Catalog --> GCRuns[(gc_runs & gc_candidates)]
 ```
 
 ## Quick Start
@@ -144,10 +151,12 @@ import os
 from pathlib import Path
 
 from parityfs import (
+    BitRotScrubber,
     ChunkingConfig,
     ClusterCoordinator,
     ErasureConfig,
     KeyRing,
+    MarkSweepReclaimer,
     MetadataCatalog,
     ShardNodeConfig,
     ShardNodeServer,
@@ -180,6 +189,19 @@ async def run_cluster_demo(root: Path) -> None:
                 await servers[4].stop()
                 recovered = await coord.get_object("datasets/sample.bin")
                 assert recovered == payload
+
+                # Restart nodes, run deep scrubber, then delete and reclaim via two-phase GC
+                await servers[0].start()
+                await servers[4].start()
+                async with BitRotScrubber(catalog, keyring=keyring) as scrubber:
+                    scrub_report = await scrubber.run_once()
+                    assert scrub_report.repair_failures == 0
+
+                await coord.delete_object("datasets/sample.bin")
+                catalog.advance_epoch()
+                async with MarkSweepReclaimer(catalog, grace_epochs=1) as reclaimer:
+                    gc_report = await reclaimer.collect()
+                    assert gc_report.tombstones_purged == 1
     finally:
         await asyncio.gather(*(s.stop() for s in servers if s.is_running))
 
