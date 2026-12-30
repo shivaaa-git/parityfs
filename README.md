@@ -15,9 +15,10 @@ FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distrib
 - **`parityfs.cluster.coordinator`**: Async striped cluster coordinator (`ClusterCoordinator`, `ReadRepairReport`) combining FastCDC chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD sealing, Cauchy RS `(k, m)` encoding, zone-aware Rendezvous Hashing placement, parallel `httpx` shard PUT/GET, degraded-mode recovery across up to `m` unavailable or corrupt nodes, and automatic inline read-repair.
 - **`parityfs.scrubber`**: Deep bit-rot scrubber (`BitRotScrubber`, `ScrubReport`, `ChunkScrubResult`, `ShardCheckResult`, `ScrubStatus`) verifying shard payloads against catalog SHA-256 digests, repairing corrupt or missing shards in-place after RS/AEAD verification, relocating shards off dead nodes onto spare nodes, and running optional periodic background passes.
 - **`parityfs.gc.reclaimer`**: Two-phase crash-safe garbage collector (`MarkSweepReclaimer`, `GCReport`, `MarkResult`, `SweepResult`, `OrphanSweepResult`) enforcing tombstone grace epochs, reconciling manifest reachability, deleting physical shards idempotently across nodes with hash guards, recovering interrupted sweeps, and cleaning orphaned node shards.
-- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `ShardConflictError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`, `ScrubberError`, `GCError`).
+- **`parityfs.chaos`**: Deterministic chaos fault-injection suite (`ChaosSuite`, `ChaosHttpTransport`, `ChaosConfig`, `ChaosRunReport`, `ChaosCampaignReport`, `KillTrigger`, `WireBitFlipRule`, `flip_bytes`, `flip_shard_bytes`, `corrupt_object_shards`) killing up to `m` shard servers mid-transfer, flipping random disk/silent/wire shard bytes, verifying over-budget failure safety, and checking post-fault recovery.
+- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `ShardConflictError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`, `ScrubberError`, `GCError`, `ChaosError`).
 
-Next components in progress: chaos fault-injection suite and CLI.
+Next component in progress: CLI.
 
 ## Architecture
 
@@ -34,6 +35,8 @@ flowchart LR
     Scrubber -->|Verify & Repair| Nodes
     GC["MarkSweepReclaimer (Two-Phase GC)"] --> Catalog
     GC -->|Guarded DELETE| Nodes
+    Chaos["ChaosSuite (Mid-Transfer Kills & Bit-Flips)"] -->|Fault Injection| Coord
+    Chaos -->|Server Kills & Corruptions| Nodes
     Catalog --> Meta[(manifests & manifest_chunks)]
     Catalog --> Chunks[(chunks & ref_count)]
     Catalog --> Shards[(shard_placements)]
@@ -50,8 +53,57 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m compileall -q src tests
+python -m compileall -q src tests benchmarks
 pytest -q
+python benchmarks/benchmark_storage.py
+```
+
+### Chaos Fault-Injection Suite
+
+```python
+import asyncio
+import os
+from pathlib import Path
+
+from parityfs import (
+    ChaosConfig,
+    ChaosSuite,
+    ChunkingConfig,
+    ErasureConfig,
+    KeyRing,
+    MetadataCatalog,
+    ShardNodeConfig,
+    ShardNodeServer,
+)
+
+
+async def run_chaos_demo(root: Path) -> None:
+    erasure = ErasureConfig(data_shards=4, parity_shards=2)
+    chunking = ChunkingConfig(algorithm="fastcdc", min_size=512, avg_size=1024, max_size=4096)
+    keyring = KeyRing.generate(key_id="chaos-dek")
+    servers = [
+        ShardNodeServer(ShardNodeConfig(node_id=f"node-{i}", data_dir=root / f"node-{i}"))
+        for i in range(erasure.total_shards + 2)
+    ]
+
+    await asyncio.gather(*(s.start() for s in servers))
+    try:
+        with MetadataCatalog(root / "catalog.db") as catalog:
+            for server in servers:
+                catalog.register_node(server.to_node_record())
+
+            suite = ChaosSuite(catalog, servers, keyring, erasure=erasure, chunking=chunking, seed=42)
+            report = await suite.run_scenario(
+                "chaos/sample.bin",
+                os.urandom(32 * 1024),
+                config=ChaosConfig(seed=42, max_killed_nodes=2, bitflip_shards_per_chunk=1),
+            )
+            assert report.put_succeeded and report.get_succeeded and report.data_verified
+    finally:
+        await asyncio.gather(*(s.stop() for s in servers if s.is_running))
+
+
+asyncio.run(run_chaos_demo(Path("chaos-data")))
 ```
 
 ### Usage Example (FastCDC, AEAD Envelope, Cauchy RS & WAL Catalog)
