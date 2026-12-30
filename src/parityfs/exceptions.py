@@ -113,3 +113,7 @@ class ScrubberError(ParityFSError):
 
 class GCError(ParityFSError):
     """Raised when mark-and-sweep garbage collection encounters invalid configuration or state."""
+
+
+class ChaosError(ParityFSError):
+    """Raised when chaos fault-injection configuration or execution is invalid."""
