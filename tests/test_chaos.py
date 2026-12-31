@@ -36,7 +36,7 @@ from parityfs.exceptions import (
     ParityFSError,
 )
 from parityfs.metadata.catalog import MetadataCatalog
-from parityfs.models import ChunkingConfig, ErasureConfig, NodeStatus, ShardStatus
+from parityfs.models import ChunkingConfig, ErasureConfig, NodeStatus
 from parityfs.scrubber import BitRotScrubber
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

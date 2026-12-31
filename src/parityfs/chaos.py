@@ -22,7 +22,7 @@ from parityfs.cluster._shard_io import hrw_rank_nodes
 from parityfs.cluster.coordinator import ClusterCoordinator
 from parityfs.cluster.node import ShardNodeServer
 from parityfs.crypto.envelope import KeyRing
-from parityfs.exceptions import ChaosError, InsufficientShardsError, ParityFSError
+from parityfs.exceptions import ChaosError, ParityFSError
 from parityfs.metadata.catalog import MetadataCatalog
 from parityfs.models import (
     ChunkDescriptor,

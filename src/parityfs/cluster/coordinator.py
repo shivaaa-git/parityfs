@@ -371,7 +371,7 @@ class ClusterCoordinator:
                         new_inputs_by_id[item.chunk_id] = item
 
                 chunk_inputs: list[ChunkInput] = []
-                for cid, chunk_bytes in chunk_entries:
+                for cid, _chunk_bytes in chunk_entries:
                     existing = existing_descriptors.get(cid)
                     if existing is not None:
                         chunk_inputs.append(

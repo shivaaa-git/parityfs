@@ -18,7 +18,6 @@ from parityfs.exceptions import (
 from parityfs.metadata.catalog import MetadataCatalog
 from parityfs.metadata.manifest import ChunkInput, build_manifest
 from parityfs.models import (
-    ChunkDescriptor,
     CipherAlgorithm,
     EncryptionEnvelopeMeta,
     ErasureConfig,
