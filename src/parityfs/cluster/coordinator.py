@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Literal, TypeAlias
 
 import httpx
@@ -340,13 +340,13 @@ class ClusterCoordinator:
                     f"need {effective_erasure.total_shards} online nodes, found {len(online_nodes)}"
                 )
 
-            uploaded_records: list[tuple[str, str, int]] = []
+            uploaded_records: set[tuple[str, str, int]] = set()
             new_inputs_by_id: dict[str, ChunkInput] = {}
 
             try:
                 if new_chunk_ids:
-                    prepared = await asyncio.gather(
-                        *(
+                    chunk_tasks = [
+                        asyncio.create_task(
                             self._prepare_and_upload_chunk(
                                 cid,
                                 unique_bytes_by_id[cid],
@@ -356,9 +356,17 @@ class ClusterCoordinator:
                                 aad_context=aad_context,
                                 uploaded_records=uploaded_records,
                             )
-                            for cid in new_chunk_ids
                         )
-                    )
+                        for cid in new_chunk_ids
+                    ]
+                    try:
+                        prepared = await asyncio.gather(*chunk_tasks)
+                    except BaseException:
+                        for task in chunk_tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*chunk_tasks, return_exceptions=True)
+                        raise
                     for item in prepared:
                         new_inputs_by_id[item.chunk_id] = item
 
@@ -400,7 +408,7 @@ class ClusterCoordinator:
                     overwrite=overwrite,
                     expected_version=expected_version,
                 )
-            except Exception:
+            except BaseException:
                 await self._cleanup_uploaded_shards(uploaded_records)
                 raise
 
@@ -554,7 +562,7 @@ class ClusterCoordinator:
         erasure: ErasureConfig,
         online_nodes: Sequence[NodeRecord],
         aad_context: str,
-        uploaded_records: list[tuple[str, str, int]],
+        uploaded_records: set[tuple[str, str, int]],
     ) -> ChunkInput:
         sealed = self._keyring.seal_chunk(
             chunk_bytes,
@@ -578,29 +586,37 @@ class ClusterCoordinator:
 
         last_error: Exception | None = None
         while pending:
-            results = await asyncio.gather(
-                *(
-                    self._put_single_shard(
-                        node,
-                        chunk_id=chunk_id,
-                        shard_index=shard_idx,
-                        is_parity=(shard_idx >= erasure.data_shards),
-                        shard_bytes=shards[shard_idx],
+            shard_tasks: list[asyncio.Task[ShardPlacement]] = []
+            for shard_idx, node in pending:
+                uploaded_records.add((node.endpoint, chunk_id, shard_idx))
+                shard_tasks.append(
+                    asyncio.create_task(
+                        self._put_single_shard(
+                            node,
+                            chunk_id=chunk_id,
+                            shard_index=shard_idx,
+                            is_parity=(shard_idx >= erasure.data_shards),
+                            shard_bytes=shards[shard_idx],
+                        )
                     )
-                    for shard_idx, node in pending
-                ),
-                return_exceptions=True,
-            )
+                )
+            try:
+                results = await asyncio.gather(*shard_tasks, return_exceptions=True)
+            except BaseException:
+                for task in shard_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*shard_tasks, return_exceptions=True)
+                raise
 
             failed_indices: list[int] = []
-            for (shard_idx, node), outcome in zip(pending, results, strict=True):
+            for (shard_idx, _node), outcome in zip(pending, results, strict=True):
                 if isinstance(outcome, BaseException):
                     if isinstance(outcome, Exception):
                         last_error = outcome
                     failed_indices.append(shard_idx)
                 else:
                     placements[shard_idx] = outcome
-                    uploaded_records.append((node.endpoint, chunk_id, shard_idx))
 
             if not failed_indices:
                 break
@@ -667,9 +683,10 @@ class ClusterCoordinator:
 
     async def _cleanup_uploaded_shards(
         self,
-        uploaded_records: Sequence[tuple[str, str, int]],
+        uploaded_records: Iterable[tuple[str, str, int]],
     ) -> None:
-        if not uploaded_records:
+        targets = tuple(uploaded_records)
+        if not targets:
             return
 
         async def _delete(endpoint: str, chunk_id: str, shard_index: int) -> None:
@@ -679,7 +696,7 @@ class ClusterCoordinator:
                     await self._client.delete(url)
 
         await asyncio.gather(
-            *(_delete(ep, cid, idx) for ep, cid, idx in uploaded_records),
+            *(_delete(ep, cid, idx) for ep, cid, idx in targets),
             return_exceptions=True,
         )
 

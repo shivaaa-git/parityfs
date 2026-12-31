@@ -1,6 +1,8 @@
 # ParityFS
 
-FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distributed object store with SQLite WAL metadata cataloging (work in progress).
+**Experimental local-cluster simulation** of a FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, ChaCha20-Poly1305 AEAD-encrypted object store backed by a centralized SQLite WAL metadata catalog.
+
+> **Project Maturity & Architectural Scope:** ParityFS demonstrates end-to-end content-defined chunking, AEAD encryption, Cauchy erasure coding, HTTP shard striping, scrubbing, two-phase GC, and chaos fault injection across local `ShardNodeServer` FastAPI processes. **It is not a decentralized production distributed filesystem:** metadata coordination relies on a single centralized SQLite WAL catalog (`MetadataCatalog`), there is no distributed consensus (Raft/Paxos) or gossip membership, and no CLI entrypoint ships in this version.
 
 ## Implemented Modules
 
@@ -21,6 +23,8 @@ FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distrib
 Next component in progress: CLI.
 
 ## Architecture
+
+> **Design Note (Centralized Catalog + Local Node Cluster):** `ClusterCoordinator` orchestrates async HTTP shard transfers across `ShardNodeServer` instances, while all object manifests, dedup ref-counts, node health, and GC checkpoints live in a single SQLite WAL file (`MetadataCatalog`). Multi-host consensus, metadata sharding, and cross-process distributed chunk locks are intentionally out of scope at this stage.
 
 ```mermaid
 flowchart LR
@@ -57,6 +61,17 @@ python -m compileall -q src tests benchmarks
 pytest -q
 python benchmarks/benchmark_storage.py
 ```
+
+**Observed Storage Benchmark Snapshot** (`Darwin arm64`, `Python 3.11.18`, `python benchmarks/benchmark_storage.py`):
+- **FastCDC 16 KiB (`prepend_256b` / `insert_127b` / `delete_97b`)**: `1.98x-1.99x` dedup ratio (`99.0%-99.6%` chunk reuse) at `~15.0 MB/s` (vs. `1.00x-1.14x` / `0%-25%` reuse for fixed 16 KiB chunking at `4,191-5,591 MB/s`).
+- **Cauchy Reed-Solomon**: `(4, 2)` at `~224 MB/s` encode / `~225 MB/s` decode / `~222 MB/s` rebuild; `(8, 4)` at `~108-109 MB/s` across 256 KiB blocks.
+
+## Explicit Non-Guarantees & Limitations
+
+- **Single Metadata Catalog (SPOF):** `MetadataCatalog` is a local SQLite WAL database; concurrent multi-coordinator processes or distributed metadata replication are not supported.
+- **No Consensus or Auto-Discovery:** Cluster membership must be registered explicitly in `MetadataCatalog`; there is no Raft/Paxos leader election or peer gossip.
+- **Pure-Python FastCDC Throughput:** Gear-hash rolling chunking runs in pure Python (`~15 MB/s` measured locally) rather than a C/Rust extension.
+- **Experimental Core Library Only:** No `parityfs` CLI binary is implemented on this branch.
 
 ### Chaos Fault-Injection Suite
 

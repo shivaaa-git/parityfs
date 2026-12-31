@@ -371,6 +371,73 @@ async def test_mid_put_server_kills_failover_degraded_and_rollback(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_strict_put_rollback_cancels_inflight_siblings_with_no_leaked_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import parityfs.cluster.coordinator as coord_mod
+
+    cat_strict, srv_strict = await _start_cluster(tmp_path / "strict-race", count=6)
+    keyring = _deterministic_keyring()
+    erasure = ErasureConfig(data_shards=4, parity_shards=2)
+    chunking = ChunkingConfig(algorithm="fastcdc", min_size=512, avg_size=1024, max_size=4096)
+    payload = random.Random(505).randbytes(6 * 1024)
+
+    orig_put = coord_mod.put_verified_shard
+    seen_chunks: list[str] = []
+
+    async def lag_non_primary_shards(
+        client: httpx.AsyncClient,
+        semaphore: asyncio.Semaphore,
+        node: object,
+        *,
+        chunk_id: str,
+        shard_index: int,
+        is_parity: bool,
+        shard_bytes: bytes,
+    ) -> object:
+        if chunk_id not in seen_chunks:
+            seen_chunks.append(chunk_id)
+        if chunk_id in seen_chunks[2:4] and getattr(node, "node_id", "") != "node-0":
+            await asyncio.sleep(0.20)
+        return await orig_put(
+            client,
+            semaphore,
+            node,  # type: ignore[arg-type]
+            chunk_id=chunk_id,
+            shard_index=shard_index,
+            is_parity=is_parity,
+            shard_bytes=shard_bytes,
+        )
+
+    monkeypatch.setattr(coord_mod, "put_verified_shard", lag_non_primary_shards)
+
+    try:
+        transport = ChaosHttpTransport(srv_strict, seed=9)
+        transport.arm_kills([KillTrigger(node_id="node-2", method="PUT", after_requests=1)])
+        async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
+            async with ClusterCoordinator(
+                cat_strict,
+                keyring,
+                erasure=erasure,
+                chunking=chunking,
+                http_client=client,
+                allow_degraded_writes=False,
+            ) as coord:
+                with pytest.raises(NodeUnavailableError):
+                    await coord.put_object("strict/race.bin", payload)
+
+        with pytest.raises(ObjectNotFoundError):
+            cat_strict.get_manifest("strict/race.bin")
+        assert cat_strict.get_stats().unique_chunks == 0
+        for s in srv_strict:
+            if s.is_running:
+                assert s.store.list_shards() == []
+    finally:
+        await _stop_cluster(cat_strict, srv_strict)
+
+
+@pytest.mark.asyncio
 async def test_over_budget_chaos_fails_safely_with_insufficient_shards(tmp_path: Path) -> None:
     catalog, servers = await _start_cluster(tmp_path, count=6)
     keyring = _deterministic_keyring()
