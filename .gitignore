@@ -15,4 +15,5 @@ venv/
 dist/
 build/
 *.egg-info/
+.parityfs/
 node_modules/
