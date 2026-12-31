@@ -1,216 +1,53 @@
 # ParityFS
 
-**Experimental local-cluster simulation** of a FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, ChaCha20-Poly1305 AEAD-encrypted object store backed by a centralized SQLite WAL metadata catalog.
+Experimental local-cluster object store prototype combining FastCDC content-defined chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD envelopes, systematic Cauchy Reed-Solomon `(k, m)` erasure coding, async FastAPI shard servers, periodic bit-rot scrubbing, two-phase mark-and-sweep GC, and seeded fault injection.
 
-> **Project Maturity & Architectural Scope:** ParityFS demonstrates end-to-end content-defined chunking, AEAD encryption, Cauchy erasure coding, HTTP shard striping, scrubbing, two-phase GC, and chaos fault injection across local `ShardNodeServer` FastAPI processes. **It is not a decentralized production distributed filesystem:** metadata coordination relies on a single centralized SQLite WAL catalog (`MetadataCatalog`), there is no distributed consensus (Raft/Paxos) or gossip membership, and no CLI entrypoint ships in this version.
+> **Current Scope:** ParityFS runs end-to-end across in-process or local-host `ShardNodeServer` FastAPI instances, backed by a **single centralized SQLite WAL catalog (`MetadataCatalog`)**. There is no distributed consensus (Raft/Paxos), gossip membership, multi-coordinator locking, or CLI entrypoint on this branch.
 
-## Implemented Modules
+## Setup, Tests & Benchmarks
 
-- **`parityfs.chunking.fastcdc`**: Content-defined chunking via a 64-bit Gear rolling hash (`FastCDCChunker`, `fastcdc_chunk`, `GEAR_TABLE`) with normalized two-phase min/avg/max threshold splitting (`mask_s`, `mask_l`, solved `normal_size`), bounded-memory binary stream chunking (`chunk_stream`), baseline fixed-size chunking (`FixedChunker`, `fixed_chunk`), and policy dispatch (`chunk_data`, `iter_chunk_data`).
-- **`parityfs.crypto.envelope`**: ChaCha20-Poly1305 AEAD chunk sealing and opening (`seal_chunk`, `open_chunk`, self-contained `PFSE` v1 binary envelopes via `seal_envelope`/`open_envelope`), length-prefixed AAD metadata binding (`build_aad`), HKDF-SHA256 subkey derivation (`derive_subkey`), keyed BLAKE2b chunk addressing (`compute_chunk_address`, `verify_chunk_address`), and thread-safe key-rotation management (`KeyRing`, `KeyRotationMetadata`, `KeyVersionRecord`, `KeyStatus`).
-- **`parityfs.erasure.gf256`**: GF(2^8) finite-field arithmetic over primitive polynomial `0x11D` (`add`, `sub`, `mul`, `div`, `inv`, `pow`, precomputed `EXP_TABLE`/`LOG_TABLE`/`MUL_TABLE`), vectorized byte-region operations (`xor_into`, `mul_region`, `mul_add_into`), and Gauss-Jordan matrix inversion (`invert_matrix`, `matmul`).
-- **`parityfs.erasure.reed_solomon`**: Systematic Cauchy Reed-Solomon `(k, m)` codec (`ReedSolomonCodec`, `build_cauchy_matrix`, `build_encoding_matrix`, `rs_encode`, `rs_decode`, `rs_reconstruct`) supporting arbitrary `k + m <= 255` profiles, zero-padded chunk encoding, and Gaussian elimination recovery for any up to `m` missing data or parity shards.
-- **`parityfs.models`**: Strict frozen Pydantic v2 domain models (`ObjectManifest`, `ManifestChunkEntry`, `ChunkDescriptor`, `ErasureConfig`, `ChunkingConfig`, `EncryptionEnvelopeMeta`, `ShardPlacement`, `NodeRecord`, `CatalogStats`, `GCRunRecord`, `GCCandidateRecord`, `GCCandidateShard`) with UTC timestamp, object key, nonce, and hex digest validation.
-- **`parityfs.metadata.manifest`**: Manifest slice assembly (`build_manifest`, `ChunkInput`), chunk-to-policy verification (`verify_manifest_integrity`), and canonical JSON round-tripping (`serialize_manifest`, `deserialize_manifest`).
-- **`parityfs.metadata.catalog`**: Thread-safe SQLite WAL metadata catalog (`MetadataCatalog`) supporting monotonic epoch tracking, storage node registration, optimistic-concurrency versioned object manifests, chunk deduplication reference counting, shard placement/status tracking, tombstoning, scrub staleness queries, and persisted two-phase GC checkpoints.
-- **`parityfs.cluster.node`**: FastAPI shard server (`ShardNodeServer`, `ShardNodeConfig`, `ShardStore`, `create_node_app`, `ShardMetadata`, `NodeHealth`) providing atomic on-disk shard persistence, `X-Shard-Sha256` validation, conditional hash-guarded deletes, capacity tracking, and on-read bit-rot checks.
-- **`parityfs.cluster.coordinator`**: Async striped cluster coordinator (`ClusterCoordinator`, `ReadRepairReport`) combining FastCDC chunking, keyed BLAKE2b deduplication, ChaCha20-Poly1305 AEAD sealing, Cauchy RS `(k, m)` encoding, zone-aware Rendezvous Hashing placement, parallel `httpx` shard PUT/GET, degraded-mode recovery across up to `m` unavailable or corrupt nodes, and automatic inline read-repair.
-- **`parityfs.scrubber`**: Deep bit-rot scrubber (`BitRotScrubber`, `ScrubReport`, `ChunkScrubResult`, `ShardCheckResult`, `ScrubStatus`) verifying shard payloads against catalog SHA-256 digests, repairing corrupt or missing shards in-place after RS/AEAD verification, relocating shards off dead nodes onto spare nodes, and running optional periodic background passes.
-- **`parityfs.gc.reclaimer`**: Two-phase crash-safe garbage collector (`MarkSweepReclaimer`, `GCReport`, `MarkResult`, `SweepResult`, `OrphanSweepResult`) enforcing tombstone grace epochs, reconciling manifest reachability, deleting physical shards idempotently across nodes with hash guards, recovering interrupted sweeps, and cleaning orphaned node shards.
-- **`parityfs.chaos`**: Deterministic chaos fault-injection suite (`ChaosSuite`, `ChaosHttpTransport`, `ChaosConfig`, `ChaosRunReport`, `ChaosCampaignReport`, `KillTrigger`, `WireBitFlipRule`, `flip_bytes`, `flip_shard_bytes`, `corrupt_object_shards`) killing up to `m` shard servers mid-transfer, flipping random disk/silent/wire shard bytes, verifying over-budget failure safety, and checking post-fault recovery.
-- **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `ShardConflictError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`, `ScrubberError`, `GCError`, `ChaosError`).
-
-Next component in progress: CLI.
-
-## Architecture
-
-> **Design Note (Centralized Catalog + Local Node Cluster):** `ClusterCoordinator` orchestrates async HTTP shard transfers across `ShardNodeServer` instances, while all object manifests, dedup ref-counts, node health, and GC checkpoints live in a single SQLite WAL file (`MetadataCatalog`). Multi-host consensus, metadata sharding, and cross-process distributed chunk locks are intentionally out of scope at this stage.
-
-```mermaid
-flowchart LR
-    Client["Caller / Async Client"] --> Coord["ClusterCoordinator (Striped PUT/GET + Read-Repair)"]
-    Coord --> Chunker["FastCDCChunker (64-bit Gear + Normalized Split)"]
-    Chunker --> Crypto["KeyRing (Keyed BLAKE2b + ChaCha20-Poly1305 AEAD)"]
-    Crypto --> Codec["ReedSolomonCodec (Cauchy GF(2^8) k+m)"]
-    Codec --> Slice["build_manifest() & verify_manifest_integrity()"]
-    Slice --> Catalog["MetadataCatalog (SQLite WAL)"]
-    Coord -->|Parallel httpx| Nodes["ShardNodeServer Cluster (FastAPI + ShardStore)"]
-    Scrubber["BitRotScrubber (Deep Verify & Heal)"] --> Catalog
-    Scrubber -->|Verify & Repair| Nodes
-    GC["MarkSweepReclaimer (Two-Phase GC)"] --> Catalog
-    GC -->|Guarded DELETE| Nodes
-    Chaos["ChaosSuite (Mid-Transfer Kills & Bit-Flips)"] -->|Fault Injection| Coord
-    Chaos -->|Server Kills & Corruptions| Nodes
-    Catalog --> Meta[(manifests & manifest_chunks)]
-    Catalog --> Chunks[(chunks & ref_count)]
-    Catalog --> Shards[(shard_placements)]
-    Catalog --> NodeReg[(nodes registry)]
-    Catalog --> GCRuns[(gc_runs & gc_candidates)]
-```
-
-## Quick Start
-
-### Setup & Verification
+Requires Python 3.11+.
 
 ```bash
+git clone https://github.com/shivaaa-git/parityfs.git
+cd parityfs
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m compileall -q src tests benchmarks
 pytest -q
 python benchmarks/benchmark_storage.py
 ```
 
-**Observed Storage Benchmark Snapshot** (`Darwin arm64`, `Python 3.11.18`, `python benchmarks/benchmark_storage.py`):
-- **FastCDC 16 KiB (`prepend_256b` / `insert_127b` / `delete_97b`)**: `1.98x-1.99x` dedup ratio (`99.0%-99.6%` chunk reuse) at `~15.0 MB/s` (vs. `1.00x-1.14x` / `0%-25%` reuse for fixed 16 KiB chunking at `4,191-5,591 MB/s`).
+### Observed Local Benchmark Snapshot
+
+Run via `python benchmarks/benchmark_storage.py` on `Darwin arm64` (`Python 3.11.18`):
+- **FastCDC 16 KiB** (`prepend_256b` / `insert_127b` / `delete_97b`): `1.98x-1.99x` dedup ratio (`99.0%-99.6%` chunk reuse) at `~15.0 MB/s` in pure Python (vs. `1.00x-1.14x` / `0%-25%` reuse for fixed 16 KiB chunking at `4,191-5,591 MB/s`).
 - **Cauchy Reed-Solomon**: `(4, 2)` at `~224 MB/s` encode / `~225 MB/s` decode / `~222 MB/s` rebuild; `(8, 4)` at `~108-109 MB/s` across 256 KiB blocks.
 
-## Explicit Non-Guarantees & Limitations
+## Architecture & Module Map
 
-- **Single Metadata Catalog (SPOF):** `MetadataCatalog` is a local SQLite WAL database; concurrent multi-coordinator processes or distributed metadata replication are not supported.
-- **No Consensus or Auto-Discovery:** Cluster membership must be registered explicitly in `MetadataCatalog`; there is no Raft/Paxos leader election or peer gossip.
-- **Pure-Python FastCDC Throughput:** Gear-hash rolling chunking runs in pure Python (`~15 MB/s` measured locally) rather than a C/Rust extension.
-- **Experimental Core Library Only:** No `parityfs` CLI binary is implemented on this branch.
-
-### Chaos Fault-Injection Suite
-
-```python
-import asyncio
-import os
-from pathlib import Path
-
-from parityfs import (
-    ChaosConfig,
-    ChaosSuite,
-    ChunkingConfig,
-    ErasureConfig,
-    KeyRing,
-    MetadataCatalog,
-    ShardNodeConfig,
-    ShardNodeServer,
-)
-
-
-async def run_chaos_demo(root: Path) -> None:
-    erasure = ErasureConfig(data_shards=4, parity_shards=2)
-    chunking = ChunkingConfig(algorithm="fastcdc", min_size=512, avg_size=1024, max_size=4096)
-    keyring = KeyRing.generate(key_id="chaos-dek")
-    servers = [
-        ShardNodeServer(ShardNodeConfig(node_id=f"node-{i}", data_dir=root / f"node-{i}"))
-        for i in range(erasure.total_shards + 2)
-    ]
-
-    await asyncio.gather(*(s.start() for s in servers))
-    try:
-        with MetadataCatalog(root / "catalog.db") as catalog:
-            for server in servers:
-                catalog.register_node(server.to_node_record())
-
-            suite = ChaosSuite(catalog, servers, keyring, erasure=erasure, chunking=chunking, seed=42)
-            report = await suite.run_scenario(
-                "chaos/sample.bin",
-                os.urandom(32 * 1024),
-                config=ChaosConfig(seed=42, max_killed_nodes=2, bitflip_shards_per_chunk=1),
-            )
-            assert report.put_succeeded and report.get_succeeded and report.data_verified
-    finally:
-        await asyncio.gather(*(s.stop() for s in servers if s.is_running))
-
-
-asyncio.run(run_chaos_demo(Path("chaos-data")))
+```mermaid
+flowchart LR
+    Client["ClusterCoordinator"] --> Chunk["FastCDC + KeyRing AEAD"]
+    Chunk --> RS["Cauchy RS (k, m)"]
+    RS --> Nodes["ShardNodeServer (FastAPI)"]
+    Client --> Catalog["MetadataCatalog (SQLite WAL)"]
+    Scrub["BitRotScrubber / MarkSweepReclaimer"] --> Catalog
+    Scrub --> Nodes
 ```
 
-### Usage Example (FastCDC, AEAD Envelope, Cauchy RS & WAL Catalog)
+| Package | What It Implements |
+| --- | --- |
+| `parityfs.chunking.fastcdc` | 64-bit Gear rolling-hash chunker (`FastCDCChunker`), bounded-memory stream chunking, fixed baseline |
+| `parityfs.crypto.envelope` | ChaCha20-Poly1305 AEAD sealing (`PFSE` v1 envelope), HKDF subkeys, keyed BLAKE2b dedup addressing, `KeyRing` rotation |
+| `parityfs.erasure` | GF(2^8) table arithmetic (`0x11D`) and systematic Cauchy Reed-Solomon `(k, m)` encoding/decoding |
+| `parityfs.metadata` | SQLite WAL `MetadataCatalog` (manifests, ref-counted chunks, shard placements, GC checkpoints) & canonical manifest verification |
+| `parityfs.cluster` | Async FastAPI `ShardNodeServer` stores + `ClusterCoordinator` HRW placement, parallel `httpx` striping, and read-repair |
+| `parityfs.scrubber` & `parityfs.gc` | Background SHA-256 bit-rot verification/healing, dead-node evacuation, and two-phase grace-epoch GC (`MarkSweepReclaimer`) |
+| `parityfs.chaos` | `ChaosSuite` & `ChaosHttpTransport` injecting mid-transfer `PUT`/`GET` kills and disk/silent/wire bit-flips |
 
-```python
-import hashlib
-import os
-from pathlib import Path
-
-from parityfs import (
-    ChunkInput,
-    ChunkingConfig,
-    ErasureConfig,
-    KeyRing,
-    MetadataCatalog,
-    NodeRecord,
-    NodeStatus,
-    ReedSolomonCodec,
-    ShardPlacement,
-    build_manifest,
-    chunk_data,
-    verify_manifest_integrity,
-)
-
-payload = os.urandom(128 * 1024)
-chunking = ChunkingConfig(algorithm="fastcdc", min_size=4096, avg_size=16384, max_size=65536)
-erasure = ErasureConfig(data_shards=4, parity_shards=2)
-codec = ReedSolomonCodec.from_config(erasure)
-keyring = KeyRing.generate(key_id="cluster-dek")
-
-chunks = chunk_data(payload, chunking)
-sealed_by_id = {}
-shards_by_id = {}
-chunk_inputs = []
-
-for chunk in chunks:
-    cid = keyring.compute_address(chunk.data)
-    if cid not in sealed_by_id:
-        sealed = keyring.seal_chunk(chunk.data, aad_context="dataset=sample")
-        sealed_by_id[cid] = sealed
-        shards_by_id[cid] = codec.encode(sealed.ciphertext)
-    sealed = sealed_by_id[cid]
-    chunk_inputs.append(
-        ChunkInput(
-            chunk_id=cid,
-            raw_size=chunk.length,
-            stored_size=sealed.stored_size,
-            encryption=sealed.meta,
-            shards=tuple(
-                ShardPlacement(
-                    shard_index=i,
-                    is_parity=(i >= erasure.data_shards),
-                    node_id=f"node-{i}",
-                    shard_hash=hashlib.sha256(shard).hexdigest(),
-                    size_bytes=len(shard),
-                )
-                for i, shard in enumerate(shards_by_id[cid])
-            ),
-        )
-    )
-
-manifest, descriptors = build_manifest(
-    object_key="datasets/sample.bin",
-    chunk_inputs=chunk_inputs,
-    content_sha256=hashlib.sha256(payload).hexdigest(),
-    erasure=erasure,
-    chunking=chunking,
-)
-verify_manifest_integrity(manifest, {d.chunk_id: d for d in descriptors})
-
-# Recover and authenticate a chunk even with 2 shards lost
-first_desc = descriptors[0]
-degraded = [None if i in (0, 4) else s for i, s in enumerate(shards_by_id[first_desc.chunk_id])]
-recovered_ciphertext = codec.decode(degraded, original_size=first_desc.stored_size)
-recovered_chunk = keyring.open_chunk(
-    recovered_ciphertext,
-    first_desc.encryption,
-    chunk_id=first_desc.chunk_id,
-    expected_aad_context="dataset=sample",
-)
-assert recovered_chunk == chunks[0].data
-
-with MetadataCatalog(Path("catalog.db")) as catalog:
-    for i in range(erasure.total_shards):
-        catalog.register_node(
-            NodeRecord(node_id=f"node-{i}", endpoint=f"http://127.0.0.1:{9100 + i}", status=NodeStatus.ONLINE)
-        )
-    committed = catalog.put_manifest(manifest, descriptors)
-    print(committed.object_key, len(committed.chunks), catalog.get_stats().dedup_ratio)
-```
-
-### Usage Example (Async Multi-Node Cluster)
+## Cluster Smoke Example
 
 ```python
 import asyncio
@@ -251,27 +88,32 @@ async def run_cluster_demo(root: Path) -> None:
             ) as coord:
                 await coord.put_object("datasets/sample.bin", payload)
 
-                # Simulate 2 dead nodes (== parity_shards) and verify degraded GET recovery
+                # Stop 2 nodes (== parity_shards) and verify degraded RS reconstruction
                 await servers[0].stop()
                 await servers[4].stop()
-                recovered = await coord.get_object("datasets/sample.bin")
-                assert recovered == payload
+                assert await coord.get_object("datasets/sample.bin") == payload
 
-                # Restart nodes, run deep scrubber, then delete and reclaim via two-phase GC
+                # Restart nodes, scrub/heal, then delete and reclaim via two-phase GC
                 await servers[0].start()
                 await servers[4].start()
                 async with BitRotScrubber(catalog, keyring=keyring) as scrubber:
-                    scrub_report = await scrubber.run_once()
-                    assert scrub_report.repair_failures == 0
+                    assert (await scrubber.run_once()).repair_failures == 0
 
                 await coord.delete_object("datasets/sample.bin")
                 catalog.advance_epoch()
                 async with MarkSweepReclaimer(catalog, grace_epochs=1) as reclaimer:
-                    gc_report = await reclaimer.collect()
-                    assert gc_report.tombstones_purged == 1
+                    assert (await reclaimer.collect()).tombstones_purged == 1
     finally:
         await asyncio.gather(*(s.stop() for s in servers if s.is_running))
 
 
 asyncio.run(run_cluster_demo(Path("cluster-data")))
 ```
+
+## Explicit Non-Guarantees
+
+- **Centralized Metadata SPOF:** All manifests, reference counts, and placements sit in a single local SQLite WAL file (`MetadataCatalog`); concurrent multi-coordinator writers or distributed metadata replication are unsupported.
+- **No Consensus or Auto-Discovery:** Nodes must be registered explicitly in `MetadataCatalog`.
+- **Pure-Python FastCDC Overhead:** Gear-hash rolling operates in Python (`~15 MB/s`), not C/Rust.
+
+MIT License. See [LICENSE](LICENSE).
