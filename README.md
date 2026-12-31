@@ -1,6 +1,6 @@
 # ParityFS
 
-FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distributed object store with SQLite WAL metadata cataloging (work in progress).
+FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distributed object store with SQLite WAL metadata cataloging.
 
 ## Implemented Modules
 
@@ -16,24 +16,27 @@ FastCDC-deduplicated, GF(2^8) Reed-Solomon erasure-coded, AEAD-encrypted distrib
 - **`parityfs.scrubber`**: Deep bit-rot scrubber (`BitRotScrubber`, `ScrubReport`, `ChunkScrubResult`, `ShardCheckResult`, `ScrubStatus`) verifying shard payloads against catalog SHA-256 digests, repairing corrupt or missing shards in-place after RS/AEAD verification, relocating shards off dead nodes onto spare nodes, and running optional periodic background passes.
 - **`parityfs.gc.reclaimer`**: Two-phase crash-safe garbage collector (`MarkSweepReclaimer`, `GCReport`, `MarkResult`, `SweepResult`, `OrphanSweepResult`) enforcing tombstone grace epochs, reconciling manifest reachability, deleting physical shards idempotently across nodes with hash guards, recovering interrupted sweeps, and cleaning orphaned node shards.
 - **`parityfs.chaos`**: Deterministic chaos fault-injection suite (`ChaosSuite`, `ChaosHttpTransport`, `ChaosConfig`, `ChaosRunReport`, `ChaosCampaignReport`, `KillTrigger`, `WireBitFlipRule`, `flip_bytes`, `flip_shard_bytes`, `corrupt_object_shards`) killing up to `m` shard servers mid-transfer, flipping random disk/silent/wire shard bytes, verifying over-budget failure safety, and checking post-fault recovery.
+- **`parityfs.bench`**: Storage benchmark module (`run_storage_benchmarks`, `benchmark_fastcdc_dedup`, `benchmark_reed_solomon`) measuring FastCDC vs fixed-size deduplication ratios and Cauchy Reed-Solomon encode/decode/reconstruct throughput.
+- **`parityfs.cli`**: Typer and Rich CLI (`parityfs`) exposing `cluster` (`init`, `start`, `stop`, `status`, `serve-node`), `put`, `get`, `ls`, `rm`, `scrub`, `gc`, and `bench`.
 - **`parityfs.exceptions`**: Typed error hierarchy rooted at `ParityFSError` (`ChunkingError`, `CryptoError`, `InvalidKeyError`, `KeyNotFoundError`, `EnvelopeFormatError`, `AuthenticationError`, `ErasureError`, `InsufficientShardsError`, `SingularMatrixError`, `GF256ZeroDivisionError`, `CatalogError`, `InvalidManifestError`, `ObjectAlreadyExistsError`, `ObjectNotFoundError`, `VersionConflictError`, `ChunkConflictError`, `MissingChunkMetadataError`, `NodeNotFoundError`, `ClusterError`, `ShardNotFoundError`, `ShardCorruptError`, `ShardConflictError`, `CapacityExceededError`, `NodeUnavailableError`, `InsufficientNodesError`, `ScrubberError`, `GCError`, `ChaosError`).
-
-Next component in progress: CLI.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Client["Caller / Async Client"] --> Coord["ClusterCoordinator (Striped PUT/GET + Read-Repair)"]
+    CLI["parityfs CLI (Typer + Rich)"] --> Coord["ClusterCoordinator (Striped PUT/GET + Read-Repair)"]
+    CLI --> Scrubber["BitRotScrubber (Deep Verify & Heal)"]
+    CLI --> GC["MarkSweepReclaimer (Two-Phase GC)"]
+    CLI --> Bench["parityfs.bench (FastCDC & RS Benchmarks)"]
     Coord --> Chunker["FastCDCChunker (64-bit Gear + Normalized Split)"]
     Chunker --> Crypto["KeyRing (Keyed BLAKE2b + ChaCha20-Poly1305 AEAD)"]
     Crypto --> Codec["ReedSolomonCodec (Cauchy GF(2^8) k+m)"]
     Codec --> Slice["build_manifest() & verify_manifest_integrity()"]
     Slice --> Catalog["MetadataCatalog (SQLite WAL)"]
     Coord -->|Parallel httpx| Nodes["ShardNodeServer Cluster (FastAPI + ShardStore)"]
-    Scrubber["BitRotScrubber (Deep Verify & Heal)"] --> Catalog
+    Scrubber --> Catalog
     Scrubber -->|Verify & Repair| Nodes
-    GC["MarkSweepReclaimer (Two-Phase GC)"] --> Catalog
+    GC --> Catalog
     GC -->|Guarded DELETE| Nodes
     Chaos["ChaosSuite (Mid-Transfer Kills & Bit-Flips)"] -->|Fault Injection| Coord
     Chaos -->|Server Kills & Corruptions| Nodes
@@ -53,10 +56,66 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m compileall -q src tests benchmarks
+python -m compileall -q .
 pytest -q
+parityfs --help
+```
+
+### CLI Workflow
+
+```bash
+# Initialize and start a 6-node RS(4, 2) cluster under ./cluster-data
+parityfs cluster init -d ./cluster-data --nodes 6 --data-shards 4 --parity-shards 2
+parityfs cluster start -d ./cluster-data
+parityfs cluster status -d ./cluster-data
+
+# Upload, list, and retrieve an object (supports '-' for stdin/stdout)
+parityfs put -d ./cluster-data ./sample.bin datasets/sample.bin
+parityfs ls -d ./cluster-data
+parityfs get -d ./cluster-data datasets/sample.bin ./restored.bin
+
+# Simulate 2 dead nodes (== m), verify degraded retrieval, restart, and scrub
+parityfs cluster stop -d ./cluster-data --node node-0 --node node-4
+parityfs get -d ./cluster-data datasets/sample.bin ./degraded.bin
+parityfs cluster start -d ./cluster-data --node node-0 --node node-4
+parityfs scrub -d ./cluster-data
+
+# Soft-delete and reclaim chunks via two-phase GC after grace epoch
+parityfs rm -d ./cluster-data datasets/sample.bin
+parityfs gc -d ./cluster-data --advance-epoch --grace-epochs 1
+parityfs cluster stop -d ./cluster-data
+```
+
+## Observed Benchmarks
+
+Measured with `parityfs bench` (`seed=2026`, `2 MiB` base payload for FastCDC vs 16 KiB fixed chunking, and `256 KiB` blocks over `15` iterations for Cauchy Reed-Solomon with `m` simultaneous erasures) on macOS arm64 (Python 3.11.18):
+
+### FastCDC vs Fixed-Size Deduplication
+
+| Scenario | Chunker | Logical Bytes | Physical Bytes | Dedup Ratio | Byte Reuse | Throughput (MB/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `prepend_256b` | `fastcdc_16k` | 4,194,560 | 2,112,009 | 1.99x | 99.3% | 16.73 |
+| `insert_127b_20pct` | `fastcdc_16k` | 4,194,431 | 2,104,659 | 1.99x | 99.6% | 16.71 |
+| `delete_97b_25pct` | `fastcdc_16k` | 4,194,207 | 2,117,109 | 1.98x | 99.0% | 16.76 |
+| `prepend_256b` | `fixed_16k` | 4,194,560 | 4,194,560 | 1.00x | 0.0% | 7019.22 |
+| `insert_127b_20pct` | `fixed_16k` | 4,194,431 | 3,784,831 | 1.11x | 19.5% | 7270.44 |
+| `delete_97b_25pct` | `fixed_16k` | 4,194,207 | 3,669,919 | 1.14x | 25.0% | 9354.24 |
+
+### Cauchy Reed-Solomon Throughput (1 MB = 1,000,000 bytes)
+
+| Profile `(k, m)` | Block Size | Iterations | Encode (MB/s) | Decode (MB/s) | Rebuild (MB/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `(4, 2)` | 262,144 | 15 | 244.58 | 245.31 | 246.91 |
+| `(8, 4)` | 262,144 | 15 | 118.18 | 118.98 | 119.05 |
+
+Reproduce locally:
+
+```bash
+parityfs bench
 python benchmarks/benchmark_storage.py
 ```
+
+## Python API Examples
 
 ### Chaos Fault-Injection Suite
 
@@ -106,7 +165,7 @@ async def run_chaos_demo(root: Path) -> None:
 asyncio.run(run_chaos_demo(Path("chaos-data")))
 ```
 
-### Usage Example (FastCDC, AEAD Envelope, Cauchy RS & WAL Catalog)
+### FastCDC, AEAD Envelope, Cauchy RS & WAL Catalog
 
 ```python
 import hashlib
@@ -195,7 +254,7 @@ with MetadataCatalog(Path("catalog.db")) as catalog:
     print(committed.object_key, len(committed.chunks), catalog.get_stats().dedup_ratio)
 ```
 
-### Usage Example (Async Multi-Node Cluster)
+### Async Multi-Node Cluster
 
 ```python
 import asyncio
